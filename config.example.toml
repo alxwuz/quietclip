@@ -1,0 +1,14 @@
+# QuietClip settings — %APPDATA%\QuietClip\config.toml
+# Edit while QuietClip is closed. The tray menu rewrites this file (comments are not kept).
+
+hotkey = "Alt+F9"        # modifiers: Alt, Ctrl, Shift, Win; keys: F1-F24, A-Z, 0-9, PrintScreen, Pause, ...
+clip_seconds = 60        # 30, 60, 120 or 300
+mic = true               # record the default microphone
+paused = false           # hotkey does nothing while paused
+autostart = true         # start with Windows (HKCU Run key)
+output_dir = ""          # empty = %USERPROFILE%\Videos\QuietClip
+monitor = 0              # 0 = primary
+fps = 30                 # 30 or 60 (30 = lowest overhead)
+max_height = 1080        # 720, 1080, or 0 for native; scaled down on the GPU, never up
+bitrate_kbps = 8000      # video target bitrate
+codec = "hevc"           # "hevc" or "h264"
