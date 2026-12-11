@@ -2,8 +2,13 @@
 
 mod app;
 mod autostart;
+mod captest;
+mod capture;
 mod config;
+mod encode;
+mod gpu;
 mod hotkey;
+mod pipeline;
 mod sound;
 mod tray;
 #[macro_use]
@@ -16,17 +21,25 @@ use windows::core::w;
 
 fn main() {
     unsafe {
+        // Physical pixels for monitor sizes; must happen before any window or capture.
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // The game always wins.
+        let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+    }
+    util::log_init(&util::local_dir());
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--capture-test") {
+        std::process::exit(captest::run(&args[1..]));
+    }
+
+    unsafe {
         // Single instance. The handle is intentionally leaked for the process lifetime.
         let mutex = CreateMutexW(None, false, w!("Local\\QuietClip"));
         if mutex.is_err() || GetLastError() == ERROR_ALREADY_EXISTS {
             return;
         }
-        // The game always wins.
-        let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-
-    util::log_init(&util::local_dir());
     if let Err(e) = app::run() {
         log!("fatal: {e}");
     }

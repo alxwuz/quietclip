@@ -74,7 +74,11 @@ An always-on, tray-only instant-replay recorder for Windows. Press a hotkey and 
 
 ### Threads
 - **Main:** Win32 message loop (tray, hotkey, `WM_DISPLAYCHANGE`). Sleeps when there are no messages.
-- **Capture/encode submit:** runs on WGC `FrameArrived` callbacks. Does the video-processor blit and `nvEncEncodePicture`.
+- **Capture/encode submit:** runs on WGC `FrameArrived` callbacks (or the DXGI duplication thread when falling back). Does the video-processor blit and `nvEncEncodePicture`.
+
+### Capture backends
+- **Windows.Graphics.Capture** is primary.
+- **DXGI Desktop Duplication** is the automatic fallback when WGC can't start. Debloated Windows images often disable the `CaptureService` that WGC depends on (error `0x80070422`). The fallback asks for 8-bit BGRA (`DuplicateOutput1`), blocks in `AcquireNextFrame` so a static screen costs nothing, paces itself at the configured fps, skips pointer-only updates, and re-duplicates with backoff after `ACCESS_LOST`.
 - **Encode output:** waits on NVENC completion events, locks the bitstream, and appends to the video ring.
 - **Audio ×2:** event-driven WASAPI capture into the PCM rings.
 - **Save:** spawned on demand, then exits.
@@ -100,7 +104,7 @@ An always-on, tray-only instant-replay recorder for Windows. Press a hotkey and 
 
 ## 5. Dependencies (keep minimal)
 - `windows` (Win32 + WinRT: Graphics.Capture, D3D11, DXGI, WASAPI, Media Foundation AAC, Shell_NotifyIcon, RegisterHotKey, PlaySound)
-- `bindgen` (build-time) for `nvEncodeAPI.h`; load `nvEncodeAPI64.dll` at runtime (no link-time dependency on NVIDIA)
+- NVENC: hand-written FFI for the subset we use (`src/encode/nvenc_sys.rs`), translated from the vendored `vendor/nvEncodeAPI.h` (API 13.0, MIT). Compile-time `size_of`/`offset_of` assertions match MSVC's layout of the same header. `nvEncodeAPI64.dll` is loaded at runtime (no link-time dependency on NVIDIA, no bindgen/libclang)
 - `serde` + `toml` for config
 - No async runtime, no GUI framework, no tray crate, no logging framework beyond a small rolling file log
 
@@ -118,10 +122,14 @@ quietclip/
     tray.rs                # Shell_NotifyIcon + menu
     hotkey.rs
     config.rs
-    capture/wgc.rs         # monitor capture session, MinUpdateInterval
-    gpu/convert.rs         # ID3D11VideoProcessor BGRA→NV12 + scale
+    capture.rs             # WGC (MinUpdateInterval) + DXGI duplication fallback + synthetic test source
+    gpu.rs                 # adapter/monitor selection, ID3D11VideoProcessor BGRA→NV12 + scale
+    pipeline.rs            # capture → convert → encode wiring, IDR cadence, stats
+    captest.rs             # --capture-test developer check
     encode/mod.rs          # Encoder trait
     encode/nvenc.rs
+    encode/nvenc_sys.rs    # NVENC FFI with layout assertions
+  vendor/nvEncodeAPI.h     # NVENC API 13.0 header (MIT), source of nvenc_sys.rs
     audio/wasapi.rs        # loopback + mic, event-driven
     ring/video.rs
     ring/pcm.rs
@@ -134,7 +142,19 @@ quietclip/
 
 ## 7. Milestones
 1. **M0 Skeleton:** tray, hotkey, config, single instance, autostart, save sound. Usage at idle measured. ✅ 2026-12-09: 374 KB exe, 0.0 ms CPU over 60 s idle, 2.4 MB private memory.
-2. **M1 Video path:** WGC → video processor → NVENC → write a raw `.hevc` stream to disk for verification. Confirm the CPU budget.
+2. **M1 Video path:** WGC → video processor → NVENC → write a raw `.hevc` stream to disk for verification. Confirm the CPU budget. 🟡 2026-12-11 (works; CPU budget not met in the worst case) (`quietclip.exe --capture-test [--synthetic] [secs] [out.hevc]`). On a GTX 1650 SUPER, 1080p30 HEVC 8 Mbps, real capture through the DXGI fallback (WGC is blocked on the dev machine) of a constantly changing desktop: 618 frames in 21 s, 0 drops, 0 decode errors, HEVC Main, BT.709 limited range, an IDR every 2 s, no B-frames. **Process CPU, cycle-exact:** 1.06–1.09% of one core on a calm desktop (29.4 fps), and **1.46–1.51% in the worst case**: a 60 fps animation captured at a full 30.1 fps, 631/631 frames, 0 drops. Per frame: capture thread ≈ 1.42M cycles (duplication acquire/release + blit + NVENC submit), encoder output thread ≈ 0.31M. Under heavy compositor load the driver calls slow down (blit call 8 → 142 µs), spinning on GPU synchronization. NVENC load 8–11%. Desktop Duplication delivers nothing while the display is off.
+
+**CPU work so far.** Kept:
+- Device created with `PREVENT_INTERNAL_THREADING_OPTIMIZATIONS` (1.75% → 1.07% on the calm desktop: the driver's worker threads were half the cost).
+- Fixed-grid source pacing, so frame rate holds at 30.
+- Pointer-only wake-ups paced too.
+- Preallocated per-frame NVENC structs.
+- 2 encode slots instead of 4 (−6 MB VRAM).
+
+Rejected:
+- **NVENC sync mode.** Its blocking `nvEncLockBitstream` spins and holds the D3D11 device lock: ~45% more CPU per frame, and capture stalls of up to 240 ms.
+
+**Open:** the worst case is still ~0.5 points over the < 1% budget on the DXGI fallback. WGC (blocked on the dev machine) is unmeasured. Revisit in M5 with real games and WGC.
 3. **M2 Replay:** video ring buffer + MP4 mux on hotkey. Clips play in Windows Media Player, VLC, Discord.
 4. **M3 Audio:** WASAPI loopback + mic → PCM rings → AAC on save, 3 tracks, A/V sync within one frame.
 5. **M4 Hardening:** device loss, display changes, secure desktop, monitor selection, HDR detection notice.
