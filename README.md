@@ -66,7 +66,7 @@ Measured on a GTX 1650 SUPER at 1080p30, 8 Mbps HEVC:
 
 | | |
 |---|---|
-| Game impact | none measurable: −0.06% average FPS, −0.07% 1% lows ([benchmark](#benchmark)) |
+| Game impact | not statistically measurable: −0.06% average FPS, −0.07% to −0.42% 1% lows across two gate runs ([benchmark](#benchmark)) |
 | CPU while recording | ~1.1–1.5% of one core (worst case: full-screen animation) |
 | Idle CPU (tray only, paused) | 0 |
 | Memory | ~200 MB private: an 80 MB video ring + 18 MB audio rings for 60 s, and ~100 MB used by the NVIDIA driver and encoder session |

@@ -13,6 +13,8 @@ First public release.
 - Audio: system loopback + microphone, kept raw in RAM and encoded to AAC only when saving.
   Three tracks: Mix (default), System audio, Microphone.
 - Faststart MP4 (`hvc1`), so clips start playing immediately in browsers and Discord.
+- Static screens cost almost nothing (no new frames are captured) yet still save a clip: the last
+  frame is re-encoded as a keyframe every 2 s while nothing changes.
 - Tray-only UI: save, open folder, mic toggle, clip length, monitor, pause, start with Windows,
   remove.
 - Hardening: rebuilds itself after GPU driver resets, resolution and monitor changes; resumes
@@ -24,8 +26,9 @@ First public release.
 - Saving a 60 s clip with three audio tracks: 834 ms.
 - A/V sync: mean offset 0.7 ms over 25 flash/beep pairs, no drift.
 - Benchmark gate (`bench\bench.ps1`, deterministic GPU load at ~166 fps, 10 runs on / 10 off):
-  **PASS**. Average FPS −0.06% (95% CI −0.15…+0.02%), 1% lows −0.07% (95% CI −0.24…+0.10%):
-  no measurable impact.
+  **PASS** on the release binary. Average FPS −0.06% (95% CI −0.37…+0.24%), 1% lows −0.42%
+  (95% CI −3.3…+2.5%, a noisier run). The previous gate run, on the build just before the
+  static-screen fix: −0.06% / −0.07%. Neither difference is statistically significant.
 
 ### Known limits
 - NVIDIA GPUs only (NVENC); AMD/Intel encoders are planned.
