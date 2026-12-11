@@ -24,6 +24,8 @@ pub trait Encoder: Send {
     fn acquire(&mut self) -> Option<usize>;
     /// Return a slot that was acquired but won't be submitted.
     fn release(&mut self, slot: usize);
+    /// Deliver any finished packets to the sink without waiting.
+    fn poll(&mut self);
     /// Encode the texture in `slot`. Takes ownership of the slot until its packet is out.
     fn submit(&mut self, slot: usize, pts: i64, force_idr: bool) -> Result<(), String>;
 }

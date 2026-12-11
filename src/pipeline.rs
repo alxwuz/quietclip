@@ -59,11 +59,11 @@ struct State {
     fatal_sent: bool,
     /// Test hook (`QC_TEST_FAIL_AFTER=<frames>`): report a fatal error after N frames.
     fail_after: Option<u64>,
-    /// GPU copy of the last converted frame, re-encoded as a keyframe when the screen has
-    /// been static for IDR_INTERVAL (capture delivers nothing then), so the buffer always
+    /// Encoder slot holding the last converted frame. Its texture stays intact until the
+    /// slot is reused for a new frame, so when the screen has been static for IDR_INTERVAL
+    /// (capture delivers nothing then) it is re-encoded as a keyframe: the buffer always
     /// holds a recent keyframe and a static screen still saves a clip.
-    last_frame: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
-    last_frame_valid: bool,
+    last_slot: Option<usize>,
     // Keep the device alive for as long as the converter/encoder use it.
     _gpu: Gpu,
 }
@@ -120,8 +120,6 @@ impl State {
             return;
         }
         self.stats.blt_us_total += t0.elapsed().as_micros() as u64;
-        unsafe { self._gpu.context.CopyResource(&self.last_frame, &enc.input_textures()[slot]) };
-        self.last_frame_valid = true;
         let force_idr = self.last_idr.is_none_or(|t| f.pts - t >= IDR_INTERVAL);
         match enc.submit(slot, f.pts, force_idr) {
             Ok(()) => {
@@ -129,6 +127,7 @@ impl State {
                     self.last_idr = Some(f.pts);
                 }
                 self.last_pts = f.pts;
+                self.last_slot = Some(slot);
                 self.stats.submitted += 1;
                 self.consecutive_errors = 0;
                 let us = t0.elapsed().as_micros() as u64;
@@ -142,16 +141,21 @@ impl State {
     /// Called every ~500 ms. Re-encodes the last frame as a keyframe if nothing was
     /// submitted for IDR_INTERVAL. A plain GPU copy plus one encode: no capture or convert.
     fn keepalive(&mut self, now: i64) {
-        if self.fatal_sent || !self.last_frame_valid || now - self.last_pts < IDR_INTERVAL {
+        let Some(enc) = self.enc.as_mut() else { return };
+        enc.poll(); // deliver the last packets promptly even when no new frame arrives
+        let Some(last) = self.last_slot else { return };
+        if self.fatal_sent || now - self.last_pts < IDR_INTERVAL {
             return;
         }
-        let Some(enc) = self.enc.as_mut() else { return };
         let Some(slot) = enc.acquire() else { return };
-        unsafe { self._gpu.context.CopyResource(&enc.input_textures()[slot], &self.last_frame) };
+        if slot != last {
+            unsafe { self._gpu.context.CopyResource(&enc.input_textures()[slot], &enc.input_textures()[last]) };
+        }
         match enc.submit(slot, now, true) {
             Ok(()) => {
                 self.last_pts = now;
                 self.last_idr = Some(now);
+                self.last_slot = Some(slot);
                 self.stats.keepalive += 1;
             }
             Err(e) => self.on_error("keepalive encode", &e),
@@ -189,7 +193,6 @@ pub fn start(cfg: &Config, sink: Sink, synthetic: bool, fatal: OnFatal) -> Resul
     let adapter = gpu.adapter_name.clone();
     let encoder = enc.name();
     let hdr = gpu.hdr;
-    let last_frame = gpu::create_nv12_textures(&gpu.device, out, 1).map_err(|e| format!("NV12 texture: {e}"))?.remove(0);
 
     let state = Arc::new(Mutex::new(State {
         conv,
@@ -202,8 +205,7 @@ pub fn start(cfg: &Config, sink: Sink, synthetic: bool, fatal: OnFatal) -> Resul
         fatal: fatal.clone(),
         fatal_sent: false,
         fail_after: std::env::var("QC_TEST_FAIL_AFTER").ok().and_then(|v| v.parse().ok()),
-        last_frame,
-        last_frame_valid: false,
+        last_slot: None,
         _gpu: gpu,
     }));
     let st = state.clone();
@@ -247,6 +249,15 @@ pub fn start(cfg: &Config, sink: Sink, synthetic: bool, fatal: OnFatal) -> Resul
 }
 
 impl Pipeline {
+    /// Deliver finished packets now (called before a save snapshot).
+    pub fn poll(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            if let Some(e) = s.enc.as_mut() {
+                e.poll();
+            }
+        }
+    }
+
     pub fn stats(&self) -> Stats {
         self.state.lock().map(|s| s.stats.clone()).unwrap_or_default()
     }

@@ -1,17 +1,17 @@
 //! NVENC HEVC encoder fed directly with D3D11 NV12 textures (no CPU copies).
 //!
-//! Async mode: `submit` maps the texture and queues the picture; a dedicated output
-//! thread sleeps on the completion event, hands the bitstream to the sink, then unmaps
-//! the input and frees the slot. (Sync mode was measured and rejected: its blocking
-//! `nvEncLockBitstream` spins and holds the D3D11 device lock, ~45% more CPU per frame
-//! and stalls in the capture thread.)
+//! Async mode without an output thread: `submit` maps the texture and queues the picture;
+//! finished pictures are harvested on the caller's thread by polling each completion
+//! event with a zero timeout (at the next `acquire`, and from the pipeline's 500 ms tick),
+//! so there is no extra thread wake-up per frame. A picture is normally done long before
+//! the next frame (a P1 1080p encode takes a few ms; frames are 33 ms apart).
+//! (Sync mode was measured and rejected: its blocking `nvEncLockBitstream` spins and holds
+//! the D3D11 device lock, ~45% more CPU per frame and stalls in the capture thread.)
 
+use std::collections::VecDeque;
 use std::ffi::{CStr, c_void};
-use std::sync::Arc;
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::thread::JoinHandle;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
@@ -30,10 +30,8 @@ struct Api {
     _lib: HMODULE,
     fl: Box<FunctionList>,
 }
-unsafe impl Send for Api {}
-unsafe impl Sync for Api {}
 
-fn load_api() -> Result<Arc<Api>, String> {
+fn load_api() -> Result<Api, String> {
     unsafe {
         let lib = LoadLibraryExW(w!("nvEncodeAPI64.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
             .map_err(|_| "nvEncodeAPI64.dll not found (no NVIDIA driver?)".to_string())?;
@@ -56,19 +54,42 @@ fn load_api() -> Result<Arc<Api>, String> {
         if create(&mut *fl) != NV_ENC_SUCCESS {
             return Err("NvEncodeAPICreateInstance failed".into());
         }
-        Ok(Arc::new(Api { _lib: lib, fl }))
+        Ok(Api { _lib: lib, fl })
     }
 }
 
-/// Encoder handle shared with the output thread.
-#[derive(Clone)]
-struct Session {
-    api: Arc<Api>,
-    enc: *mut c_void,
+struct Work {
+    slot: usize,
+    mapped: *mut c_void,
 }
-unsafe impl Send for Session {}
 
-impl Session {
+pub struct Nvenc {
+    api: Api,
+    enc: *mut c_void,
+    textures: Vec<ID3D11Texture2D>,
+    registered: Vec<*mut c_void>,
+    bitstreams: Vec<*mut c_void>,
+    events: Vec<HANDLE>,
+    free: Vec<usize>,
+    /// Submitted pictures in submission order, waiting to be harvested.
+    pending: VecDeque<Work>,
+    sink: Sink,
+    // Reused every frame: no per-frame allocation.
+    pic: Box<PicParams>,
+    map: Box<MapInputResource>,
+    lock: Box<LockBitstream>,
+    frame_idx: u32,
+}
+unsafe impl Send for Nvenc {}
+
+macro_rules! call {
+    ($me:expr, $f:ident ( $($arg:expr),* ), $what:expr) => {{
+        let f = $me.api.fl.$f.ok_or(concat!(stringify!($f), " missing"))?;
+        $me.check(unsafe { f($me.enc, $($arg),*) }, $what)
+    }};
+}
+
+impl Nvenc {
     fn check(&self, status: Status, what: &str) -> Result<(), String> {
         if status == NV_ENC_SUCCESS {
             return Ok(());
@@ -84,39 +105,7 @@ impl Session {
         };
         Err(format!("{what} failed: NVENCSTATUS {status} {detail}"))
     }
-}
 
-macro_rules! call {
-    ($s:expr, $f:ident ( $($arg:expr),* ), $what:expr) => {{
-        let f = $s.api.fl.$f.ok_or(concat!(stringify!($f), " missing"))?;
-        $s.check(unsafe { f($s.enc, $($arg),*) }, $what)
-    }};
-}
-
-struct Work {
-    slot: usize,
-    mapped: *mut c_void,
-}
-unsafe impl Send for Work {}
-
-pub struct Nvenc {
-    s: Session,
-    textures: Vec<ID3D11Texture2D>,
-    registered: Vec<*mut c_void>,
-    bitstreams: Vec<*mut c_void>,
-    events: Vec<HANDLE>,
-    free_rx: Receiver<usize>,
-    free_tx: SyncSender<usize>,
-    work_tx: Option<SyncSender<Work>>,
-    thread: Option<JoinHandle<()>>,
-    // Reused every frame: no per-frame allocation on the capture thread.
-    pic: Box<PicParams>,
-    map: Box<MapInputResource>,
-    frame_idx: u32,
-}
-unsafe impl Send for Nvenc {}
-
-impl Nvenc {
     pub fn new(gpu: &Gpu, settings: Settings, sink: Sink) -> Result<Self, String> {
         let api = load_api()?;
         let (w, h) = settings.size;
@@ -133,21 +122,20 @@ impl Nvenc {
         if status != NV_ENC_SUCCESS {
             return Err(format!("nvEncOpenEncodeSessionEx failed: NVENCSTATUS {status}"));
         }
-        let s = Session { api, enc };
         // From here on, Drop cleans up whatever was created.
-        let (free_tx, free_rx) = sync_channel(SLOTS);
         let mut me = Nvenc {
-            s: s.clone(),
+            api,
+            enc,
             textures: Vec::new(),
             registered: Vec::new(),
             bitstreams: Vec::new(),
             events: Vec::new(),
-            free_rx,
-            free_tx,
-            work_tx: None,
-            thread: None,
+            free: Vec::with_capacity(SLOTS),
+            pending: VecDeque::with_capacity(SLOTS),
+            sink,
             pic: zeroed(),
             map: zeroed(),
+            lock: zeroed(),
             frame_idx: 0,
         };
 
@@ -155,8 +143,8 @@ impl Nvenc {
         let mut preset = zeroed::<PresetConfig>();
         preset.version = PRESET_CONFIG_VER;
         preset.preset_cfg.version = CONFIG_VER;
-        let get_preset = s.api.fl.get_encode_preset_config_ex.ok_or("preset fn missing")?;
-        s.check(
+        let get_preset = me.api.fl.get_encode_preset_config_ex.ok_or("preset fn missing")?;
+        me.check(
             unsafe { get_preset(enc, CODEC_HEVC_GUID, PRESET_P1_GUID, TUNING_HIGH_QUALITY, &mut *preset) },
             "nvEncGetEncodePresetConfigEx",
         )?;
@@ -206,25 +194,24 @@ impl Nvenc {
         init.max_encode_width = w;
         init.max_encode_height = h;
         init.tuning_info = TUNING_HIGH_QUALITY;
-        call!(s, initialize_encoder(&mut *init), "nvEncInitializeEncoder")?;
+        call!(me, initialize_encoder(&mut *init), "nvEncInitializeEncoder")?;
 
         me.textures = gpu::create_nv12_textures(&gpu.device, (w, h), SLOTS).map_err(|e| format!("NV12 textures: {e}"))?;
-        for t in &me.textures {
+        for i in 0..SLOTS {
             let mut reg = zeroed::<RegisterResource>();
             reg.version = REGISTER_RESOURCE_VER;
             reg.resource_type = RESOURCE_TYPE_DIRECTX;
             reg.width = w;
             reg.height = h;
-            reg.resource_to_register = t.as_raw();
+            reg.resource_to_register = me.textures[i].as_raw();
             reg.buffer_format = BUFFER_FORMAT_NV12;
             reg.buffer_usage = BUFFER_USAGE_INPUT_IMAGE;
-            call!(s, register_resource(&mut *reg), "nvEncRegisterResource")?;
+            call!(me, register_resource(&mut *reg), "nvEncRegisterResource")?;
             me.registered.push(reg.registered_resource);
-        }
-        for _ in 0..SLOTS {
+
             let mut bs = zeroed::<CreateBitstreamBuffer>();
             bs.version = CREATE_BITSTREAM_BUFFER_VER;
-            call!(s, create_bitstream_buffer(&mut *bs), "nvEncCreateBitstreamBuffer")?;
+            call!(me, create_bitstream_buffer(&mut *bs), "nvEncCreateBitstreamBuffer")?;
             me.bitstreams.push(bs.bitstream_buffer);
 
             let ev = unsafe { CreateEventW(None, false, false, None) }.map_err(|e| e.to_string())?;
@@ -232,28 +219,9 @@ impl Nvenc {
             let mut ep = zeroed::<EventParams>();
             ep.version = EVENT_PARAMS_VER;
             ep.completion_event = ev.0;
-            call!(s, register_async_event(&mut *ep), "nvEncRegisterAsyncEvent")?;
+            call!(me, register_async_event(&mut *ep), "nvEncRegisterAsyncEvent")?;
+            me.free.push(i);
         }
-        for i in 0..SLOTS {
-            me.free_tx.send(i).unwrap();
-        }
-
-        let (work_tx, work_rx) = sync_channel::<Work>(SLOTS);
-        let out = OutputThread {
-            s: s.clone(),
-            bitstreams: me.bitstreams.iter().map(|p| *p as usize).collect(),
-            events: me.events.iter().map(|h| h.0 as usize).collect(),
-            free_tx: me.free_tx.clone(),
-            sink,
-        };
-        me.thread = Some(
-            std::thread::Builder::new()
-                .name("nvenc-out".into())
-                .stack_size(64 * 1024) // it only waits, copies a pointer and calls the sink
-                .spawn(move || out.run(work_rx))
-                .map_err(|e| e.to_string())?,
-        );
-        me.work_tx = Some(work_tx);
 
         let p = &mut me.pic;
         p.version = PIC_PARAMS_VER;
@@ -263,47 +231,37 @@ impl Nvenc {
         p.buffer_fmt = BUFFER_FORMAT_NV12;
         p.picture_struct = PIC_STRUCT_FRAME;
         me.map.version = MAP_INPUT_RESOURCE_VER;
+        me.lock.version = LOCK_BITSTREAM_VER;
 
         log!("nvenc: HEVC {w}x{h} {}fps {} kbps VBR, P1, no B-frames, async x{SLOTS}", settings.fps, settings.bitrate_kbps);
         Ok(me)
     }
-}
 
-struct OutputThread {
-    s: Session,
-    bitstreams: Vec<usize>,
-    events: Vec<usize>,
-    free_tx: SyncSender<usize>,
-    sink: Sink,
-}
-
-impl OutputThread {
-    fn run(mut self, work: Receiver<Work>) {
-        let mut lock = zeroed::<LockBitstream>();
-        for w in work {
-            let ev = HANDLE(self.events[w.slot] as *mut c_void);
-            // A real sleep until NVENC signals completion; the lock below then never waits.
-            unsafe { WaitForSingleObject(ev, 5000) };
-            lock.version = LOCK_BITSTREAM_VER;
-            lock.flags = 0;
-            lock.output_bitstream = self.bitstreams[w.slot] as *mut c_void;
-            let s = &self.s;
+    /// Deliver finished pictures to the sink, oldest first. `wait_ms` = 0 only takes what
+    /// is already done (a cheap event poll); a real wait is used only when draining.
+    fn harvest(&mut self, wait_ms: u32) {
+        while let Some(w) = self.pending.front() {
+            if unsafe { WaitForSingleObject(self.events[w.slot], wait_ms) } != WAIT_OBJECT_0 {
+                break;
+            }
+            let Work { slot, mapped } = self.pending.pop_front().unwrap();
+            self.lock.flags = 0; // already complete: returns without waiting
+            self.lock.output_bitstream = self.bitstreams[slot];
+            let lock: *mut LockBitstream = &mut *self.lock;
             let r: Result<(), String> = (|| {
-                call!(s, lock_bitstream(&mut *lock), "nvEncLockBitstream")?;
-                let data = unsafe {
-                    std::slice::from_raw_parts(lock.bitstream_buffer_ptr as *const u8, lock.bitstream_size_in_bytes as usize)
-                };
-                let key = lock.picture_type == PIC_TYPE_IDR || lock.picture_type == PIC_TYPE_I;
-                (self.sink)(data, lock.output_time_stamp as i64, key);
-                call!(s, unlock_bitstream(lock.output_bitstream), "nvEncUnlockBitstream")
+                call!(self, lock_bitstream(lock), "nvEncLockBitstream")?;
+                let l = &*self.lock;
+                let data = unsafe { std::slice::from_raw_parts(l.bitstream_buffer_ptr as *const u8, l.bitstream_size_in_bytes as usize) };
+                let key = l.picture_type == PIC_TYPE_IDR || l.picture_type == PIC_TYPE_I;
+                (self.sink)(data, l.output_time_stamp as i64, key);
+                call!(self, unlock_bitstream(self.bitstreams[slot]), "nvEncUnlockBitstream")
             })();
             if let Err(e) = r {
                 log!("nvenc output: {e}");
             }
-            let _ = (|| call!(s, unmap_input_resource(w.mapped), "nvEncUnmapInputResource"))();
-            let _ = self.free_tx.send(w.slot);
+            let _ = (|| call!(self, unmap_input_resource(mapped), "nvEncUnmapInputResource"))();
+            self.free.push(slot);
         }
-        log!("nvenc output thread: cycles {}M", crate::pipeline::thread_cycles() / 1_000_000);
     }
 }
 
@@ -317,18 +275,22 @@ impl Encoder for Nvenc {
     }
 
     fn acquire(&mut self) -> Option<usize> {
-        self.free_rx.try_recv().ok()
+        self.harvest(0);
+        self.free.pop()
     }
 
     fn release(&mut self, slot: usize) {
-        let _ = self.free_tx.send(slot);
+        self.free.push(slot);
+    }
+
+    fn poll(&mut self) {
+        self.harvest(0);
     }
 
     fn submit(&mut self, slot: usize, pts: i64, force_idr: bool) -> Result<(), String> {
-        let s = self.s.clone();
         self.map.registered_resource = self.registered[slot];
         let map: *mut MapInputResource = &mut *self.map;
-        if let Err(e) = call!(s, map_input_resource(map), "nvEncMapInputResource") {
+        if let Err(e) = call!(self, map_input_resource(map), "nvEncMapInputResource") {
             self.release(slot);
             return Err(e);
         }
@@ -342,50 +304,43 @@ impl Encoder for Nvenc {
         p.completion_event = self.events[slot].0;
         self.frame_idx = self.frame_idx.wrapping_add(1);
         let pic: *mut PicParams = &mut *self.pic;
-        if let Err(e) = call!(s, encode_picture(pic), "nvEncEncodePicture") {
-            let _ = call!(s, unmap_input_resource(mapped), "unmap");
+        if let Err(e) = call!(self, encode_picture(pic), "nvEncEncodePicture") {
+            let _ = call!(self, unmap_input_resource(mapped), "unmap");
             self.release(slot);
             return Err(e);
         }
-        self.work_tx
-            .as_ref()
-            .unwrap()
-            .send(Work { slot, mapped })
-            .map_err(|_| "nvenc output thread gone".to_string())
+        self.pending.push_back(Work { slot, mapped });
+        Ok(())
     }
 }
 
 impl Drop for Nvenc {
     fn drop(&mut self) {
-        // Let the output thread drain every in-flight picture first.
-        self.work_tx.take();
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-        let s = self.s.clone();
-        let fl = &s.api.fl;
+        // Deliver every in-flight picture first.
+        self.harvest(5000);
+        let fl = &self.api.fl;
         unsafe {
             for ev in self.events.drain(..) {
                 if let Some(f) = fl.unregister_async_event {
                     let mut ep = zeroed::<EventParams>();
                     ep.version = EVENT_PARAMS_VER;
                     ep.completion_event = ev.0;
-                    f(s.enc, &mut *ep);
+                    f(self.enc, &mut *ep);
                 }
                 let _ = CloseHandle(ev);
             }
             for b in self.bitstreams.drain(..) {
                 if let Some(f) = fl.destroy_bitstream_buffer {
-                    f(s.enc, b);
+                    f(self.enc, b);
                 }
             }
             for r in self.registered.drain(..) {
                 if let Some(f) = fl.unregister_resource {
-                    f(s.enc, r);
+                    f(self.enc, r);
                 }
             }
             if let Some(f) = fl.destroy_encoder {
-                f(s.enc);
+                f(self.enc);
             }
         }
     }

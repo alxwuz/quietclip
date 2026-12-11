@@ -152,6 +152,10 @@ impl Recorder {
         if self.saving.swap(true, Ordering::AcqRel) {
             return false;
         }
+        // Make sure packets the encoder has finished are in the ring before snapshotting.
+        if let Some(p) = &self.pipeline {
+            p.poll();
+        }
         let now = now_100ns();
         let job = SaveJob {
             now,

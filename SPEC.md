@@ -43,8 +43,8 @@ An always-on, tray-only instant-replay recorder for Windows. Press a hotkey and 
 
 | Metric | Budget | 0.1.0 status (GTX 1650 SUPER, DXGI fallback) |
 |---|---|---|
-| Avg FPS and 1% lows | Not statistically distinguishable from baseline (10 vs 10 runs); mean difference ≤ 0.5% | ✅ −0.06% / −0.07%, both CIs include 0 (M5) |
-| CPU while recording | < 1% of one core, averaged | ⚠️ 1.07% calm desktop, 1.46% worst case (full-screen animation). WGC path unmeasured: the dev machine's CaptureService is disabled. No measurable game impact (row above). |
+| Avg FPS and 1% lows | Not statistically distinguishable from baseline (10 vs 10 runs); mean difference ≤ 0.5% | ⏳ pending: the published gate runs were invalid (display asleep, nothing captured); rerun with the guarded bench script |
+| CPU while recording | < 1% of one core, averaged | ⚠️ 0.1.0: 1.07% calm desktop, 1.46% worst case (DXGI fallback, full-screen animation). After 0.1.0, harvesting NVENC output on the capture thread (no output thread) and dropping the per-frame keepalive copy cut the synthetic-source cost from 1.000% to 0.837% (4 runs each, sd ≈ 0.02); re-measurement with real capture is pending (the display was asleep). WGC path unmeasured: CaptureService is disabled on the dev machine. |
 | QuietClip's own memory (excluding rings and the GPU driver) | < 30 MB | ✅ ~2 MB |
 | GPU driver + encoder session (outside our control) | — (recorded, not budgeted) | ~105 MB private / ~41 MB working set: D3D11 device +48 MB, NVENC session +57 MB (logged at pipeline start) |
 | Binary | < 5 MB, single exe, no runtime or installer | ✅ ~0.6 MB |
