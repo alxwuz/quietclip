@@ -144,11 +144,18 @@ pub struct Pipeline {
 
 /// `fatal` is called (once, from a capture thread) if the pipeline breaks for good.
 pub fn start(cfg: &Config, sink: Sink, synthetic: bool, fatal: OnFatal) -> Result<Pipeline, String> {
+    let mem = |stage: &str| {
+        let (p, w) = crate::util::memory_mb();
+        log!("memory {stage}: private {p:.1} MB, working set {w:.1} MB");
+    };
+    mem("before pipeline");
     let gpu = gpu::open(cfg.monitor).map_err(|e| format!("D3D11 device: {e}"))?;
+    mem("after D3D11 device");
     let src = gpu.monitor_size;
     let out = gpu::output_size(src, cfg.max_height);
     let settings = Settings { size: out, fps: cfg.fps, bitrate_kbps: cfg.bitrate_kbps };
     let enc: Box<dyn Encoder> = Box::new(Nvenc::new(&gpu, settings, sink)?);
+    mem("after NVENC session");
     let conv = Converter::new(&gpu, src, out, cfg.fps, enc.input_textures()).map_err(|e| format!("video processor: {e}"))?;
     let adapter = gpu.adapter_name.clone();
     let encoder = enc.name();
@@ -184,6 +191,7 @@ pub fn start(cfg: &Config, sink: Sink, synthetic: bool, fatal: OnFatal) -> Resul
         gpu_ref.min_interval = 0; // the backend already paces; timestamps alone are too jittery
     }
     drop(gpu_ref);
+    mem("after capture start");
     let capture_method = capture.method;
     log!(
         "pipeline: {} {}x{} -> {}x{} @{}fps, {} -> {}{}",

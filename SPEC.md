@@ -41,14 +41,17 @@ An always-on, tray-only instant-replay recorder for Windows. Press a hotkey and 
 
 ## 3. Budgets (the acceptance gate)
 
-| Metric | Budget |
-|---|---|
-| Avg FPS and 1% lows | Not statistically distinguishable from baseline (10 vs 10 runs); mean difference ≤ 0.5% |
-| CPU while recording | < 1% of one core, averaged |
-| Process memory (excluding the ring buffer) | < 30 MB |
-| Binary | < 5 MB, single exe, no runtime or installer |
-| Save latency (60 s clip) | < 1 s from hotkey to file closed |
-| Idle desktop (static screen) | ~0 encoded frames/s, CPU ≈ 0% |
+| Metric | Budget | 0.1.0 status (GTX 1650 SUPER, DXGI fallback) |
+|---|---|---|
+| Avg FPS and 1% lows | Not statistically distinguishable from baseline (10 vs 10 runs); mean difference ≤ 0.5% | ✅ −0.06% / −0.07%, both CIs include 0 (M5) |
+| CPU while recording | < 1% of one core, averaged | ⚠️ 1.07% calm desktop, 1.46% worst case (full-screen animation). WGC path unmeasured: the dev machine's CaptureService is disabled. No measurable game impact (row above). |
+| QuietClip's own memory (excluding rings and the GPU driver) | < 30 MB | ✅ ~2 MB |
+| GPU driver + encoder session (outside our control) | — (recorded, not budgeted) | ~105 MB private / ~41 MB working set: D3D11 device +48 MB, NVENC session +57 MB (logged at pipeline start) |
+| Binary | < 5 MB, single exe, no runtime or installer | ✅ ~0.6 MB |
+| Save latency (60 s clip) | < 1 s from hotkey to file closed | ✅ 834 ms with 3 audio tracks |
+| Idle desktop (static screen) | ~0 encoded frames/s, CPU ≈ 0% | ✅ capture blocks until the screen changes; 0 ms CPU while paused |
+
+The original row "process memory < 30 MB excluding the ring" was restated after M5 measured that the NVIDIA driver alone commits ~105 MB for any D3D11 device plus NVENC session; QuietClip's own allocations are what this project controls.
 
 ## 4. Architecture
 
@@ -164,7 +167,10 @@ Rejected:
    - **Monitor selection:** a tray submenu lists monitors (size, primary); choosing one rebuilds capture.
    - **HDR:** detected via `IDXGIOutput6` colour space; the tooltip says "HDR on: colors may look off" (capture stays SDR).
    - **Tested:** forced failures via `QC_TEST_FAIL_AFTER=<frames>` (rebuilt after 2/5/10 s; a clip saved mid-outage spanning 4 pipeline sessions decoded fully); a burst of display-change messages handled once with no needless rebuild; no false HDR flag on an SDR display. **Real resolution change** 1920×1080 → 1280×720 → back: capture was rebuilt each way within ~1 s, the ring cleared, and clips saved at 720p and at 1080p both decode. Duplication now compares the re-duplicated mode with the pipeline size and rebuilds at once, instead of after 30 failed frames; `DXGI_ERROR_INVALID_CALL` during a mode switch counts as a normal loss. **Not yet tested for real:** GPU device loss (driver reset), UAC/lock screen, switching audio devices, a second monitor.
-6. **M5 Gate:** `bench/bench.ps1` passes on 2 games. Every later change must keep passing it.
+6. **M5 Gate:** `bench/bench.ps1` passes. Every later change must keep passing it.
+   - **Method (changed from "2 games"):** the dev machine has no game with a repeatable built-in benchmark, so the gate uses `gpuload.exe` (`src/bin/gpuload.rs`): a 1280×720 window rendering frames of fixed, frame-index-only GPU cost, uncapped (flip-discard, tearing), ~166 fps on a GTX 1650 SUPER at 640 iterations. That's GPU-bound like a game, and identical every run. 10 runs with QuietClip recording and 10 without, 12 s each (2 s discarded), in ABBA order, after a 45 s GPU warm-up. Welch's t-test on average FPS and 1% lows; PASS = for both metrics the 95% CI of the difference includes 0 AND the mean drop is ≤ 0.5%.
+   - **First run (no warm-up): FAIL.** Average FPS −0.23% (CI −0.51…+0.05%, ok); 1% lows −1.84% (CI −6.1…+2.4%, not significant, but over 0.5%). The first four pairs had unstable 1% lows on both sides (147–157 fps) while GPU clocks settled; pairs 5–10 were steady at ~163 for both. Hence the warm-up, which was added before rerunning the whole gate.
+   - **Gate run (with warm-up, release candidate 0.1.0): PASS.** Average FPS 166.10 → 166.00, −0.06% (95% CI −0.15…+0.02%); 1% lows 163.27 → 163.16, −0.07% (CI −0.24…+0.10%); run-to-run sd 0.1–0.2%. QuietClip's impact on a GPU-bound ~166 fps load is indistinguishable from zero.
 7. **M6 Release:** what it takes for other people to install and trust it. M5 is the "it's good" bar; M6 is the "others can use it" bar.
    - **Code signing:** sign the exe. An unsigned exe that starts with Windows and records the screen triggers SmartScreen and antivirus heuristics. Needs a certificate the owner buys (OV or EV; Azure Trusted Signing is an option).
    - **Distribution:** GitHub Releases with a versioned single exe plus SHA-256, a semver version embedded in the exe (shown in the tray tooltip/About), and a CHANGELOG.

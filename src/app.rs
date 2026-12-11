@@ -11,7 +11,7 @@ use windows::Win32::UI::Shell::{NIN_SELECT, NINF_KEY, ShellExecuteW};
 use windows::Win32::System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, GetMessageW,
-    HICON, KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_SHOWNORMAL,
+    HICON, IDYES, KillTimer, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_SHOWNORMAL,
     SetTimer, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_TIMER, WNDCLASSW,
     WS_OVERLAPPED,
 };
@@ -43,6 +43,7 @@ const ID_MIC: u32 = 102;
 const ID_PAUSE: u32 = 103;
 const ID_AUTOSTART: u32 = 104;
 const ID_QUIT: u32 = 105;
+const ID_REMOVE: u32 = 106;
 const ID_LEN_BASE: u32 = 200; // + index into CLIP_LENGTHS
 const ID_MON_BASE: u32 = 300; // + monitor index
 
@@ -90,7 +91,7 @@ impl App {
         } else {
             format!("{} unavailable", self.cfg.hotkey)
         };
-        format!("QuietClip — {state}\nSave: {hk}")
+        format!("QuietClip {} — {state}\nSave: {hk}", env!("CARGO_PKG_VERSION"))
     }
 
     /// Callback for the pipeline: runs on a capture thread, so it only posts a message.
@@ -192,6 +193,7 @@ fn show_menu(hwnd: HWND) {
         Item::Cmd { id: ID_PAUSE, label: "Pause", checked: cfg.paused },
         Item::Cmd { id: ID_AUTOSTART, label: "Start with Windows", checked: cfg.autostart },
         Item::Sep,
+        Item::Cmd { id: ID_REMOVE, label: "Remove QuietClip…", checked: false },
         Item::Cmd { id: ID_QUIT, label: "Quit", checked: false },
     ];
     let cmd = tray::popup(hwnd, &items);
@@ -241,6 +243,7 @@ fn on_command(hwnd: HWND, cmd: u32) {
                 }
             });
         }
+        ID_REMOVE => remove_quietclip(hwnd),
         ID_QUIT => unsafe {
             let _ = DestroyWindow(hwnd);
         },
@@ -282,6 +285,43 @@ fn save_clip() {
             log!("save ignored: one is already running");
         }
     });
+}
+
+/// Uninstall without an installer: confirm, remove the startup entry, delete settings and
+/// logs (never clips), then quit. The user deletes the exe themselves.
+fn remove_quietclip(hwnd: HWND) {
+    let Some(clips) = with_app(|a| a.cfg.clips_dir()) else { return };
+    let text = wide(&format!(
+        "Remove QuietClip?
+
+This removes it from startup and deletes its settings and logs:
+  {}
+  {}
+
+Your clips are kept:
+  {}
+
+Afterwards you can delete quietclip.exe.",
+        crate::util::config_dir().display(),
+        crate::util::local_dir().display(),
+        clips.display()
+    ));
+    let yes = unsafe { MessageBoxW(Some(hwnd), pcwstr(&text), w!("Remove QuietClip"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) } == IDYES;
+    if !yes {
+        return;
+    }
+    with_app(|a| {
+        a.rec.stop();
+        a.cfg.autostart = false; // nothing writes config after this point
+    });
+    let _ = autostart::apply(false);
+    log!("removing QuietClip settings and logs");
+    crate::util::log_close();
+    let _ = std::fs::remove_dir_all(crate::util::config_dir());
+    let _ = std::fs::remove_dir_all(crate::util::local_dir());
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
 }
 
 fn open_clips_folder() {
@@ -397,7 +437,8 @@ pub fn run() -> Result<()> {
     let cfg_path = Config::path();
     let cfg = Config::load(&cfg_path);
     log!(
-        "start: hotkey={} clip={}s mic={} paused={} autostart={} monitor={} {}fps max_h={} {}kbps {} out={}",
+        "start v{}: hotkey={} clip={}s mic={} paused={} autostart={} monitor={} {}fps max_h={} {}kbps {} out={}",
+        env!("CARGO_PKG_VERSION"),
         cfg.hotkey, cfg.clip_seconds, cfg.mic, cfg.paused, cfg.autostart, cfg.monitor, cfg.fps,
         cfg.max_height, cfg.bitrate_kbps, cfg.codec, cfg.clips_dir().display()
     );

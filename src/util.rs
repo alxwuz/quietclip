@@ -78,6 +78,13 @@ pub fn log_init(dir: &Path) {
     }
 }
 
+/// Close the log file (before deleting the log folder on uninstall).
+pub fn log_close() {
+    if let Ok(mut g) = LOG.lock() {
+        *g = None;
+    }
+}
+
 pub fn log(msg: &str) {
     if let Ok(mut g) = LOG.lock() {
         if let Some(f) = g.as_mut() {
@@ -89,4 +96,15 @@ pub fn log(msg: &str) {
 #[macro_export]
 macro_rules! log {
     ($($t:tt)*) => { $crate::util::log(&format!($($t)*)) };
+}
+
+/// (private bytes, working set) of this process in MB, for diagnostics in the log.
+pub fn memory_mb() -> (f64, f64) {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+    unsafe {
+        let _ = GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut _ as *mut PROCESS_MEMORY_COUNTERS, c.cb);
+    }
+    (c.PrivateUsage as f64 / 1e6, c.WorkingSetSize as f64 / 1e6)
 }
