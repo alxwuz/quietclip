@@ -81,6 +81,10 @@ impl App {
         } else if let Some(e) = &self.error {
             // Tooltips are capped at 127 chars; keep the reason short.
             format!("not recording, retrying: {}", e.chars().take(60).collect::<String>())
+        } else if self.rec.method.starts_with("DXGI") {
+            // Measured: any Desktop Duplication session costs ~14% FPS in GPU-bound games,
+            // independent of capture rate (it changes how Windows presents every frame).
+            format!("recording last {} s\nFallback capture: may cost ~14% game FPS. See README.", self.cfg.clip_seconds)
         } else if self.rec.hdr {
             format!("recording last {} s\nHDR on: colors may look off", self.cfg.clip_seconds)
         } else {

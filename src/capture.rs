@@ -60,6 +60,11 @@ pub fn start(gpu: &Gpu, fps: u32, on_frame: impl Fn(Frame) + Send + Sync + 'stat
         Ok((inner, paced)) => Ok(Capture { method: "Windows.Graphics.Capture", self_paced: paced, inner }),
         Err(e) => {
             log!("capture: WGC unavailable ({e}); falling back to DXGI Desktop Duplication");
+            log!(
+                "capture: note: an open desktop-duplication session costs ~14% FPS in GPU-bound games \
+                 (measured, independent of capture rate). Enable the Windows 'CaptureService' for the \
+                 low-overhead path; see README."
+            );
             let inner = start_dxgi(gpu, fps, on_frame, fatal)?;
             Ok(Capture { method: "DXGI Desktop Duplication", self_paced: true, inner })
         }

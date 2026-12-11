@@ -66,7 +66,7 @@ Measured on a GTX 1650 SUPER at 1080p30, 8 Mbps HEVC:
 
 | | |
 |---|---|
-| Game impact | re-measurement pending: the first published gate runs were invalid (display asleep, nothing captured); see [CHANGELOG](CHANGELOG.md) |
+| Game impact | **With the DXGI fallback: about −14% FPS in GPU-bound games** (163 → 140 fps in the benchmark). This is the cost of Windows Desktop Duplication itself: FFmpeg's grabber costs the same, even at 1 fps. QuietClip's own convert + encode costs ~1%. The primary Windows.Graphics.Capture path is not measured yet. |
 | CPU while recording | ~1.1–1.5% of one core (worst case: full-screen animation) |
 | Idle CPU (tray only, paused) | 0 |
 | Memory | ~200 MB private: an 80 MB video ring + 18 MB audio rings for 60 s, and ~100 MB used by the NVIDIA driver and encoder session |
@@ -97,6 +97,11 @@ screen and UAC prompts, and audio device switches. The full design is in [`SPEC.
 
 ## Known limits
 
+- **If Windows.Graphics.Capture is unavailable, the fallback costs about 14% FPS in GPU-heavy games.**
+  Debloated Windows images often disable the `CaptureService` it needs; the tray tooltip tells you
+  when QuietClip is on the fallback. To re-enable the service (admin PowerShell, then sign out and
+  back in):
+  `Set-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Services\CaptureService -Name Start -Value 3`
 - SDR only: with Windows HDR on, colors may look washed out (the tray tooltip says so).
 - Old games using true exclusive fullscreen can bypass the desktop compositor and capture black.
 - DRM-protected video (some players and browsers) captures as black.

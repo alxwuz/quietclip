@@ -107,7 +107,7 @@ for ($i = 1; $i -le $Runs; $i++) {
                 Select-String "Stats \{ delivered: (\d+)" | Select-Object -Last 1
             $delivered = if ($last) { [int]$last.Matches[0].Groups[1].Value } else { 0 }
             if ($delivered -lt [int]($Seconds * 10)) {
-                throw "on-run $i: QuietClip captured only $delivered frames (display off or asleep?). Aborting: the result would not measure capture."
+                throw "on-run ${i}: QuietClip captured only ${delivered} frames (display off or asleep?). Aborting: the result would not measure capture."
             }
         }
     }

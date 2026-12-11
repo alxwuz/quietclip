@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Measured (replaces the withdrawn 0.1.0 benchmark claim)
+- **Benchmark gate with real capture: FAIL on the DXGI Desktop Duplication fallback.** GPU-bound
+  load 162.9 → 140.3 fps (−13.9%, 95% CI −15.9…−11.9%), 1% lows −11.7%. The diagnosis shows the
+  cost is Desktop Duplication itself: FFmpeg's `ddagrab` costs the same −15%, even when grabbing
+  at 1 fps, while QuietClip's own convert + encode pipeline (synthetic source) costs ~1%.
+  Windows.Graphics.Capture, the primary path, is not measured yet.
+- CPU while recording (worst case, real capture): median 0.92%, mean 1.00% of one core, down from
+  ~1.48% in 0.1.0.
+
+### Changed
+- NVENC output is harvested on the capture thread (no output thread), and the keepalive copies
+  from the last encoder slot instead of every frame: about −33% CPU.
+- When on the fallback, the tray tooltip and log warn about its cost and point to enabling the
+  Windows CaptureService.
+- `bench\bench.ps1` aborts any "on" run in which QuietClip didn't actually capture.
+
 ## 0.1.0 — 2026-12-11
 
 First public release.
