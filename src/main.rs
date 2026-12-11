@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod audio;
 mod autostart;
 mod captest;
 mod capture;
@@ -8,7 +9,10 @@ mod config;
 mod encode;
 mod gpu;
 mod hotkey;
+mod mp4;
 mod pipeline;
+mod recorder;
+mod ring;
 mod sound;
 mod tray;
 #[macro_use]

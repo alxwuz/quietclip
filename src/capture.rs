@@ -197,20 +197,27 @@ unsafe impl Send for SendDup {}
 
 fn dxgi_loop(ctx: DxgiCtx, first: SendDup, stop: Arc<AtomicBool>, on_frame: OnFrame) {
     let mut dup = Some(first.0);
-    let mut backoff = Duration::from_millis(500);
-    let (mut acquired, mut pointer_only, mut timeouts) = (0u64, 0u64, 0u64);
+    let mut backoff = Duration::ZERO;
+    let (mut acquired, mut pointer_only, mut timeouts, mut lost) = (0u64, 0u64, 0u64, 0u64);
+    let mut lost_at = Instant::now();
     let mut next_due = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         let Some(d) = dup.as_ref() else {
-            // Lost (mode change, secure desktop, UAC): retry quietly with backoff.
-            std::thread::sleep(backoff);
+            // Lost (mode change, fullscreen/flip transition, secure desktop, UAC). Usually
+            // re-duplicating works immediately; back off only while it keeps failing.
+            if !backoff.is_zero() {
+                std::thread::sleep(backoff);
+            }
             match duplicate(&ctx) {
                 Ok(d) => {
-                    log!("capture: desktop duplication restored");
+                    let gap = lost_at.elapsed().as_millis();
+                    if gap > 100 {
+                        log!("capture: desktop duplication restored after {gap} ms");
+                    }
                     dup = Some(d);
-                    backoff = Duration::from_millis(500);
+                    backoff = Duration::ZERO;
                 }
-                Err(_) => backoff = (backoff * 2).min(Duration::from_secs(10)),
+                Err(_) => backoff = (backoff * 2).clamp(Duration::from_millis(50), Duration::from_secs(10)),
             }
             continue;
         };
@@ -250,12 +257,14 @@ fn dxgi_loop(ctx: DxgiCtx, first: SendDup, stop: Arc<AtomicBool>, on_frame: OnFr
                 if e.code() != DXGI_ERROR_ACCESS_LOST {
                     log!("capture: AcquireNextFrame: {e}");
                 }
+                lost += 1;
+                lost_at = Instant::now();
                 dup = None;
             }
         }
     }
     log!(
-        "capture: dxgi stopped: acquired {acquired}, pointer-only {pointer_only}, timeouts {timeouts}, thread cycles {}M",
+        "capture: dxgi stopped: acquired {acquired}, pointer-only {pointer_only}, timeouts {timeouts}, lost {lost}, thread cycles {}M",
         crate::pipeline::thread_cycles() / 1_000_000
     );
 }

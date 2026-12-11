@@ -7,19 +7,24 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 use windows::Win32::UI::Shell::{NIN_SELECT, NINF_KEY, ShellExecuteW};
+use windows::Win32::System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, GetMessageW,
-    HICON, MSG, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_SHOWNORMAL,
-    WINDOW_EX_STYLE, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WNDCLASSW, WS_OVERLAPPED,
+    HICON, KillTimer, MSG, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_SHOWNORMAL, SetTimer,
+    WINDOW_EX_STYLE, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::{PCWSTR, Result, w};
 
 use crate::config::{CLIP_LENGTHS, Config};
 use crate::tray::{self, Item, WM_TRAY};
 use crate::util::{pcwstr, wide};
+use crate::recorder::Recorder;
 use crate::{autostart, hotkey, log, sound};
 
 const HOTKEY_SAVE: i32 = 1;
+const TIMER_RETRY: usize = 1;
+/// Retry a failed capture start this often (device lost, display off, driver update...).
+const RETRY_MS: u32 = 30_000;
 
 const ID_SAVE: u32 = 100;
 const ID_OPEN: u32 = 101;
@@ -37,6 +42,8 @@ struct App {
     icon_paused: HICON,
     hotkey_ok: bool,
     msg_taskbar_created: u32,
+    rec: Recorder,
+    error: Option<String>,
 }
 
 thread_local! {
@@ -49,11 +56,18 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 
 impl App {
     fn icon(&self) -> HICON {
-        if self.cfg.paused { self.icon_paused } else { self.icon_on }
+        if self.cfg.paused || !self.rec.is_running() { self.icon_paused } else { self.icon_on }
     }
 
     fn tip(&self) -> String {
-        let state = if self.cfg.paused { "paused" } else { "not recording yet (M0)" };
+        let state = if self.cfg.paused {
+            "paused".to_string()
+        } else if let Some(e) = &self.error {
+            // Tooltips are capped at 127 chars; keep the reason short.
+            format!("not recording, retrying: {}", e.chars().take(60).collect::<String>())
+        } else {
+            format!("recording last {} s", self.cfg.clip_seconds)
+        };
         let hk = if self.hotkey_ok {
             self.cfg.hotkey.clone()
         } else {
@@ -68,6 +82,29 @@ impl App {
 
     fn save_cfg(&self) {
         self.cfg.save(&self.cfg_path);
+    }
+
+    /// Start capture; on failure, show why and retry on a timer (fail quiet, no dialogs).
+    fn start_recording(&mut self) {
+        match self.rec.start(&self.cfg) {
+            Ok(()) => {
+                self.error = None;
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_RETRY);
+                }
+                log!("recording via {}", self.rec.method);
+            }
+            Err(e) => {
+                if self.error.as_deref() != Some(e.as_str()) {
+                    log!("recording failed to start: {e}");
+                }
+                self.error = Some(e);
+                unsafe {
+                    SetTimer(Some(self.hwnd), TIMER_RETRY, RETRY_MS, None);
+                }
+            }
+        }
+        self.refresh_tray();
     }
 }
 
@@ -111,14 +148,25 @@ fn on_command(hwnd: HWND, cmd: u32) {
                 a.cfg.mic = !a.cfg.mic;
                 a.save_cfg();
                 log!("mic {}", a.cfg.mic);
+                a.rec.set_mic(a.cfg.mic);
             });
         }
         ID_PAUSE => {
             with_app(|a| {
                 a.cfg.paused = !a.cfg.paused;
                 a.save_cfg();
-                a.refresh_tray();
                 log!("paused {}", a.cfg.paused);
+                if a.cfg.paused {
+                    // Paused means zero capture cost, not just "ignore the hotkey".
+                    a.rec.stop();
+                    a.error = None;
+                    unsafe {
+                        let _ = KillTimer(Some(a.hwnd), TIMER_RETRY);
+                    }
+                    a.refresh_tray();
+                } else {
+                    a.start_recording();
+                }
             });
         }
         ID_AUTOSTART => {
@@ -141,20 +189,28 @@ fn on_command(hwnd: HWND, cmd: u32) {
                 a.cfg.clip_seconds = CLIP_LENGTHS[(c - ID_LEN_BASE) as usize];
                 a.save_cfg();
                 log!("clip length {}s", a.cfg.clip_seconds);
+                a.rec.resize(&a.cfg);
+                a.refresh_tray();
             });
         }
         _ => {}
     }
 }
 
-/// M0: no capture pipeline yet. Confirms the hotkey path end to end with the save sound.
+/// Snapshot the ring and write the MP4 on a background thread; the sound confirms it.
 fn save_clip() {
-    let Some(paused) = with_app(|a| a.cfg.paused) else { return };
-    if paused {
-        return;
-    }
-    log!("save requested (no recorder yet)");
-    sound::play_saved();
+    with_app(|a| {
+        if a.cfg.paused {
+            return;
+        }
+        let started = a.rec.save(&a.cfg, |result| match result {
+            Ok(_) => sound::play_saved(),
+            Err(e) => log!("save failed: {e}"),
+        });
+        if !started {
+            log!("save ignored: one is already running");
+        }
+    });
 }
 
 fn open_clips_folder() {
@@ -176,11 +232,23 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             LRESULT(0)
         }
         WM_HOTKEY if wp.0 as i32 == HOTKEY_SAVE => {
+            if with_app(|_| ()).is_none() {
+                log!("hotkey: app state busy, save skipped");
+            }
             save_clip();
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_RETRY => {
+            with_app(|a| {
+                if !a.cfg.paused && !a.rec.is_running() {
+                    a.start_recording();
+                }
+            });
             LRESULT(0)
         }
         WM_DESTROY => {
             with_app(|a| {
+                a.rec.stop();
                 tray::remove(a.hwnd);
                 unsafe {
                     let _ = UnregisterHotKey(Some(a.hwnd), HOTKEY_SAVE);
@@ -223,6 +291,8 @@ pub fn run() -> Result<()> {
     }
 
     unsafe {
+        // WinRT (Windows.Graphics.Capture) on this UI thread.
+        let _ = RoInitialize(RO_INIT_SINGLETHREADED);
         let hinstance = GetModuleHandleW(PCWSTR::null())?.into();
         let class = w!("QuietClipHidden");
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinstance, lpszClassName: class, ..Default::default() };
@@ -247,6 +317,7 @@ pub fn run() -> Result<()> {
             }
         };
 
+        let cfg_clone = cfg.clone();
         let app = App {
             hwnd,
             cfg,
@@ -255,9 +326,16 @@ pub fn run() -> Result<()> {
             icon_paused: tray::make_icon(0x80_8080),
             hotkey_ok,
             msg_taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+            rec: Recorder::new(&cfg_clone),
+            error: None,
         };
         tray::add(hwnd, app.icon(), &app.tip());
         APP.with(|a| *a.borrow_mut() = Some(app));
+        with_app(|a| {
+            if !a.cfg.paused {
+                a.start_recording();
+            }
+        });
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

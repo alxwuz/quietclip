@@ -130,11 +130,10 @@ quietclip/
     encode/nvenc.rs
     encode/nvenc_sys.rs    # NVENC FFI with layout assertions
   vendor/nvEncodeAPI.h     # NVENC API 13.0 header (MIT), source of nvenc_sys.rs
-    audio/wasapi.rs        # loopback + mic, event-driven
-    ring/video.rs
-    ring/pcm.rs
-    save/mod.rs            # snapshot → AAC → mix → mux
-    save/mp4.rs
+    ring.rs                # video packet ring (GOP-aligned eviction, snapshot)
+    recorder.rs            # pipeline → ring; save thread; clip retiming
+    mp4.rs                 # faststart MP4 writer: hvc1 + AAC tracks, interleaved; SPS parsing for hvcC
+    audio.rs               # WASAPI capture, PCM window render + mix, Media Foundation AAC
     autostart.rs           # HKCU Run key
   bench/
     bench.ps1              # PresentMon runs, 10 vs 10, Welch t-test, CSV + verdict
@@ -155,10 +154,17 @@ Rejected:
 - **NVENC sync mode.** Its blocking `nvEncLockBitstream` spins and holds the D3D11 device lock: ~45% more CPU per frame, and capture stalls of up to 240 ms.
 
 **Open:** the worst case is still ~0.5 points over the < 1% budget on the DXGI fallback. WGC (blocked on the dev machine) is unmeasured. Revisit in M5 with real games and WGC.
-3. **M2 Replay:** video ring buffer + MP4 mux on hotkey. Clips play in Windows Media Player, VLC, Discord.
-4. **M3 Audio:** WASAPI loopback + mic → PCM rings → AAC on save, 3 tracks, A/V sync within one frame.
+3. **M2 Replay:** video ring buffer + MP4 mux on hotkey. Clips play in Windows Media Player, VLC, Discord. 🟡 2026-12-11. The tray app records from launch (pausing stops capture entirely). Alt+F9 snapshots the ring and writes a faststart `hvc1` MP4 on a background thread, then plays the sound. Measured: a 60.2 s clip saved in 39 ms, a 24.6 s clip in 8 ms; 0 drops at ~29.4 fps; all frames decode (ffprobe/ffmpeg). The ring is 79 MB for 60 s at 8 Mbps and evicts whole GOPs only. After a static stretch the old starting IDR is pulled forward to the window start (−2 s), and the last frame lasts until the moment of saving. A failed capture start shows on the tray tooltip and retries every 30 s. DXGI `ACCESS_LOST` now re-duplicates immediately (gaps went from ~0.55 s to ~0). Playback confirmed by the user in a desktop player (video only, as expected before M3 audio). **Not yet verified:** VLC and Discord specifically, and pause/resume and clip-length changes from the tray menu. **Over budget:** private memory is ~178 MB (79 MB ring + ~95 MB mostly NVIDIA driver/NVENC session; working set ~86 MB) against the < 30 MB non-ring target. Investigate in M5.
+4. **M3 Audio:** WASAPI loopback + mic → PCM rings → AAC on save, 3 tracks, A/V sync within one frame. ✅ 2026-12-11. Event-driven WASAPI shared mode at 48 kHz s16 via `AUTOCONVERTPCM` (system stereo loopback, mic mono). Packets are stored raw with their QPC timestamps (rings: 12 MB system + 6 MB mic for 60 s). At save time each packet is placed at its own timestamp: silence where nothing played, and packets within 2 ms are butted together. The tracks are encoded in parallel with the Windows Media Foundation AAC encoder (LC, 160/96 kbps). Track order: Mix (default) / System audio / Microphone, as alternates; with the mic off, just System audio. The edit-list priming is 0 (measured: that encoder already trims its delay). **Measured:** A/V offset over 25 flash/beep pairs, mean 0.7 ms (range −35…+17 ms, within ±1 frame of capture quantization); no drift (periods 1.00055 vs 0.99992 s); the System track has no dropouts. The holes in the Mix track during that test were the mic picking up the speakers. A 60.7 s clip with 3 tracks saved in 834 ms; app CPU 1.28% of a core on a calm desktop; private memory 197 MB. **Unexplained once:** the first run that opened the mic had pipeline stalls of up to 1.25 s and the hotkey didn't save; the next three runs were clean. **Not handled yet (M4):** switching the default audio device mid-session (loopback stays on the old device until the stream breaks).
 5. **M4 Hardening:** device loss, display changes, secure desktop, monitor selection, HDR detection notice.
 6. **M5 Gate:** `bench/bench.ps1` passes on 2 games. Every later change must keep passing it.
+7. **M6 Release:** what it takes for other people to install and trust it. M5 is the "it's good" bar; M6 is the "others can use it" bar.
+   - **Code signing:** sign the exe. An unsigned exe that starts with Windows and records the screen triggers SmartScreen and antivirus heuristics. Needs a certificate the owner buys (OV or EV; Azure Trusted Signing is an option).
+   - **Distribution:** GitHub Releases with a versioned single exe plus SHA-256, a semver version embedded in the exe (shown in the tray tooltip/About), and a CHANGELOG.
+   - **README:** what it does, requirements (Windows 11, NVIDIA GPU for v1; 24H2+ recommended), config reference, the DXGI fallback for debloated Windows, the known limits (exclusive fullscreen, DRM black frames, display off = no frames), and where clips, config and logs live.
+   - **License** for QuietClip's own code (vendored `nvEncodeAPI.h` is MIT; keep its notice).
+   - **Uninstall without an installer:** a tray "Remove QuietClip…" action that deletes the Run key and offers to delete config and logs (never clips), then quits.
+   - **Release checklist:** clean-machine test (fresh Windows 11 VM with an NVIDIA GPU or passthrough), the M5 benchmark re-run on the release build, and a test clip played in Windows Media Player, VLC, a browser and Discord.
 
 ## 8. Requirements and risks
 - **OS:** Windows 11 required (WGC `IsBorderRequired`). **24H2+ recommended**: `MinUpdateInterval` and static-frame skipping exist only there. On older builds, extra frames are dropped in the callback; the capture copy still costs something, but encoding is skipped.
