@@ -4,10 +4,10 @@ use windows::Win32::Foundation::{HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT_NV12,
-    DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput, IDXGIOutput6};
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::core::{Interface, Result};
 
@@ -19,14 +19,30 @@ pub struct Gpu {
     pub output: IDXGIOutput,
     pub monitor_size: (u32, u32),
     pub adapter_name: String,
+    /// Windows HDR is on for this monitor (v1 captures SDR only; colors may look off).
+    pub hdr: bool,
 }
 
-/// Pick the monitor by index (0 = primary, then DXGI enumeration order) and create the
-/// device on the adapter that drives it, so captured frames never cross adapters.
-pub fn open(monitor_index: u32) -> Result<Gpu> {
+/// A desktop monitor as QuietClip numbers them: 0 = primary, then DXGI order.
+#[derive(Clone)]
+struct Output {
+    adapter: IDXGIAdapter1,
+    output: IDXGIOutput,
+    monitor: HMONITOR,
+    rect: RECT,
+    adapter_name: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MonitorInfo {
+    pub size: (u32, u32),
+    pub primary: bool,
+}
+
+fn outputs() -> Result<Vec<Output>> {
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
-        let mut outputs: Vec<(IDXGIAdapter1, IDXGIOutput, HMONITOR, RECT, String)> = Vec::new();
+        let mut outputs = Vec::new();
         let mut a = 0;
         while let Ok(adapter) = factory.EnumAdapters1(a) {
             let name = adapter
@@ -37,7 +53,13 @@ pub fn open(monitor_index: u32) -> Result<Gpu> {
             while let Ok(output) = adapter.EnumOutputs(o) {
                 if let Ok(desc) = output.GetDesc() {
                     if desc.AttachedToDesktop.as_bool() {
-                        outputs.push((adapter.clone(), output.clone(), desc.Monitor, desc.DesktopCoordinates, name.clone()));
+                        outputs.push(Output {
+                            adapter: adapter.clone(),
+                            output: output.clone(),
+                            monitor: desc.Monitor,
+                            rect: desc.DesktopCoordinates,
+                            adapter_name: name.clone(),
+                        });
                     }
                 }
                 o += 1;
@@ -45,17 +67,55 @@ pub fn open(monitor_index: u32) -> Result<Gpu> {
             a += 1;
         }
         // Primary monitor (origin at 0,0) first.
-        outputs.sort_by_key(|(_, _, _, r, _)| !(r.left == 0 && r.top == 0));
-        let (adapter, output, monitor, rect, adapter_name) = outputs
+        outputs.sort_by_key(|o| !(o.rect.left == 0 && o.rect.top == 0));
+        Ok(outputs)
+    }
+}
+
+fn size_of_rect(r: &RECT) -> (u32, u32) {
+    ((r.right - r.left) as u32, (r.bottom - r.top) as u32)
+}
+
+/// Monitors in QuietClip's numbering (for the tray menu and display-change checks).
+pub fn monitors() -> Vec<MonitorInfo> {
+    outputs()
+        .unwrap_or_default()
+        .iter()
+        .map(|o| MonitorInfo { size: size_of_rect(&o.rect), primary: o.rect.left == 0 && o.rect.top == 0 })
+        .collect()
+}
+
+/// The monitor that `open(index)` would pick (falls back to the primary).
+pub fn resolve_monitor(index: u32) -> Option<MonitorInfo> {
+    let m = monitors();
+    m.get(index as usize).or(m.first()).cloned()
+}
+
+fn is_hdr(output: &IDXGIOutput) -> bool {
+    unsafe {
+        output
+            .cast::<IDXGIOutput6>()
+            .and_then(|o| o.GetDesc1())
+            .map(|d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+            .unwrap_or(false)
+    }
+}
+
+/// Pick the monitor by index (0 = primary, then DXGI enumeration order) and create the
+/// device on the adapter that drives it, so captured frames never cross adapters.
+pub fn open(monitor_index: u32) -> Result<Gpu> {
+    unsafe {
+        let all = outputs()?;
+        let o = all
             .get(monitor_index as usize)
-            .or(outputs.first())
+            .or(all.first())
             .cloned()
             .ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))?;
 
         let mut device = None;
         let mut context = None;
         D3D11CreateDevice(
-            &adapter,
+            &o.adapter,
             D3D_DRIVER_TYPE_UNKNOWN,
             HMODULE::default(),
             // One tiny blit per frame: driver worker threads would cost more than they save.
@@ -75,8 +135,16 @@ pub fn open(monitor_index: u32) -> Result<Gpu> {
         // The game always wins on the GPU too (-7 = lowest).
         let _ = device.cast::<IDXGIDevice>()?.SetGPUThreadPriority(-7);
 
-        let size = ((rect.right - rect.left) as u32, (rect.bottom - rect.top) as u32);
-        Ok(Gpu { device, context, monitor, output, monitor_size: size, adapter_name })
+        let hdr = is_hdr(&o.output);
+        Ok(Gpu {
+            device,
+            context,
+            monitor: o.monitor,
+            monitor_size: size_of_rect(&o.rect),
+            output: o.output,
+            adapter_name: o.adapter_name,
+            hdr,
+        })
     }
 }
 

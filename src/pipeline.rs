@@ -4,12 +4,17 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+pub use crate::capture::OnFatal;
+
 use crate::capture::{self, Capture, Frame};
 use crate::config::Config;
 use crate::encode::nvenc::Nvenc;
 use crate::encode::{Encoder, Settings, Sink};
 use crate::gpu::{self, Converter, Gpu};
 use crate::log;
+
+/// This many failed frames in a row means the pipeline is broken (restart it).
+const MAX_CONSECUTIVE_ERRORS: u32 = 30;
 
 /// Force an IDR this often (100 ns units) so a clip can start within 2 s of any point.
 const IDR_INTERVAL: i64 = 20_000_000;
@@ -47,13 +52,49 @@ struct State {
     last_idr: Option<i64>,
     min_interval: i64,
     stats: Stats,
+    consecutive_errors: u32,
+    fatal: OnFatal,
+    fatal_sent: bool,
+    /// Test hook (`QC_TEST_FAIL_AFTER=<frames>`): report a fatal error after N frames.
+    fail_after: Option<u64>,
     // Keep the device alive for as long as the converter/encoder use it.
     _gpu: Gpu,
 }
 unsafe impl Send for State {}
 
 impl State {
+    /// Count a failed frame; report the pipeline as broken (once) when the GPU device is
+    /// gone or failures keep coming. The app then rebuilds everything from scratch.
+    fn on_error(&mut self, what: &str, e: &str) {
+        if self.stats.errors == 0 {
+            log!("{what} failed: {e}");
+        }
+        self.stats.errors += 1;
+        self.consecutive_errors += 1;
+        let removed = unsafe { self._gpu.device.GetDeviceRemovedReason() }.err();
+        if let Some(r) = removed {
+            self.report_fatal(format!("GPU device lost ({r})"));
+        } else if self.consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
+            self.report_fatal(format!("{what} keeps failing: {e}"));
+        }
+    }
+
+    fn report_fatal(&mut self, reason: String) {
+        if !self.fatal_sent {
+            self.fatal_sent = true;
+            log!("pipeline broken: {reason}");
+            (self.fatal)(reason);
+        }
+    }
+
     fn on_frame(&mut self, f: Frame) {
+        if self.fatal_sent {
+            return;
+        }
+        if self.fail_after.is_some_and(|n| self.stats.submitted >= n) {
+            self.report_fatal("test failure (QC_TEST_FAIL_AFTER)".into());
+            return;
+        }
         self.stats.delivered += 1;
         // Backstop for builds without MinUpdateInterval: enforce the frame rate here.
         if self.last_pts != 0 && f.pts - self.last_pts < self.min_interval * 9 / 10 {
@@ -68,10 +109,7 @@ impl State {
         let t0 = Instant::now();
         if let Err(e) = self.conv.blt(f.texture, f.content, slot) {
             enc.release(slot);
-            if self.stats.errors == 0 {
-                log!("convert failed: {e}");
-            }
-            self.stats.errors += 1;
+            self.on_error("convert", &e.to_string());
             return;
         }
         self.stats.blt_us_total += t0.elapsed().as_micros() as u64;
@@ -83,16 +121,12 @@ impl State {
                 }
                 self.last_pts = f.pts;
                 self.stats.submitted += 1;
+                self.consecutive_errors = 0;
                 let us = t0.elapsed().as_micros() as u64;
                 self.stats.submit_us_total += us;
                 self.stats.submit_us_max = self.stats.submit_us_max.max(us);
             }
-            Err(e) => {
-                if self.stats.errors == 0 {
-                    log!("encode failed: {e}");
-                }
-                self.stats.errors += 1;
-            }
+            Err(e) => self.on_error("encode", &e),
         }
     }
 }
@@ -105,9 +139,11 @@ pub struct Pipeline {
     pub adapter: String,
     pub encoder: &'static str,
     pub capture_method: &'static str,
+    pub hdr: bool,
 }
 
-pub fn start(cfg: &Config, sink: Sink, synthetic: bool) -> Result<Pipeline, String> {
+/// `fatal` is called (once, from a capture thread) if the pipeline breaks for good.
+pub fn start(cfg: &Config, sink: Sink, synthetic: bool, fatal: OnFatal) -> Result<Pipeline, String> {
     let gpu = gpu::open(cfg.monitor).map_err(|e| format!("D3D11 device: {e}"))?;
     let src = gpu.monitor_size;
     let out = gpu::output_size(src, cfg.max_height);
@@ -116,6 +152,7 @@ pub fn start(cfg: &Config, sink: Sink, synthetic: bool) -> Result<Pipeline, Stri
     let conv = Converter::new(&gpu, src, out, cfg.fps, enc.input_textures()).map_err(|e| format!("video processor: {e}"))?;
     let adapter = gpu.adapter_name.clone();
     let encoder = enc.name();
+    let hdr = gpu.hdr;
 
     let state = Arc::new(Mutex::new(State {
         conv,
@@ -124,6 +161,10 @@ pub fn start(cfg: &Config, sink: Sink, synthetic: bool) -> Result<Pipeline, Stri
         last_idr: None,
         min_interval: 10_000_000 / cfg.fps.max(1) as i64,
         stats: Stats::default(),
+        consecutive_errors: 0,
+        fatal: fatal.clone(),
+        fatal_sent: false,
+        fail_after: std::env::var("QC_TEST_FAIL_AFTER").ok().and_then(|v| v.parse().ok()),
         _gpu: gpu,
     }));
     let st = state.clone();
@@ -136,7 +177,7 @@ pub fn start(cfg: &Config, sink: Sink, synthetic: bool) -> Result<Pipeline, Stri
     let capture = if synthetic {
         capture::start_synthetic(&gpu_ref._gpu, cfg.fps, on_frame)
     } else {
-        capture::start(&gpu_ref._gpu, cfg.fps, on_frame)
+        capture::start(&gpu_ref._gpu, cfg.fps, on_frame, fatal)
     }
     .map_err(|e| format!("capture: {e}"))?;
     if capture.self_paced {
@@ -144,8 +185,11 @@ pub fn start(cfg: &Config, sink: Sink, synthetic: bool) -> Result<Pipeline, Stri
     }
     drop(gpu_ref);
     let capture_method = capture.method;
-    log!("pipeline: {} {}x{} -> {}x{} @{}fps, {} -> {}", adapter, src.0, src.1, out.0, out.1, cfg.fps, capture_method, encoder);
-    Ok(Pipeline { capture: Some(capture), state, src_size: src, out_size: out, adapter, encoder, capture_method })
+    log!(
+        "pipeline: {} {}x{} -> {}x{} @{}fps, {} -> {}{}",
+        adapter, src.0, src.1, out.0, out.1, cfg.fps, capture_method, encoder, if hdr { " (HDR display)" } else { "" }
+    );
+    Ok(Pipeline { capture: Some(capture), state, src_size: src, out_size: out, adapter, encoder, capture_method, hdr })
 }
 
 impl Pipeline {

@@ -17,7 +17,7 @@ use windows::Graphics::SizeInt32;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIDevice, IDXGIOutput,
+    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIDevice, IDXGIOutput,
     IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::System::Performance::QueryPerformanceFrequency;
@@ -37,6 +37,9 @@ pub struct Frame<'a> {
 }
 
 type OnFrame = Arc<dyn Fn(Frame) + Send + Sync>;
+/// Called (from a capture thread) when capture can never recover on its own: the GPU
+/// device was removed or the captured monitor went away. The owner rebuilds everything.
+pub type OnFatal = Arc<dyn Fn(String) + Send + Sync>;
 
 pub struct Capture {
     pub method: &'static str,
@@ -47,17 +50,17 @@ pub struct Capture {
 }
 
 enum Inner {
-    Wgc { session: GraphicsCaptureSession, pool: Direct3D11CaptureFramePool, token: i64 },
+    Wgc { session: GraphicsCaptureSession, pool: Direct3D11CaptureFramePool, token: i64, item: GraphicsCaptureItem, closed_token: i64 },
     Dxgi { stop: Arc<AtomicBool>, thread: Option<JoinHandle<()>> },
 }
 
-pub fn start(gpu: &Gpu, fps: u32, on_frame: impl Fn(Frame) + Send + Sync + 'static) -> Result<Capture> {
+pub fn start(gpu: &Gpu, fps: u32, on_frame: impl Fn(Frame) + Send + Sync + 'static, fatal: OnFatal) -> Result<Capture> {
     let on_frame: OnFrame = Arc::new(on_frame);
-    match start_wgc(gpu, fps, on_frame.clone()) {
+    match start_wgc(gpu, fps, on_frame.clone(), fatal.clone()) {
         Ok((inner, paced)) => Ok(Capture { method: "Windows.Graphics.Capture", self_paced: paced, inner }),
         Err(e) => {
             log!("capture: WGC unavailable ({e}); falling back to DXGI Desktop Duplication");
-            let inner = start_dxgi(gpu, fps, on_frame)?;
+            let inner = start_dxgi(gpu, fps, on_frame, fatal)?;
             Ok(Capture { method: "DXGI Desktop Duplication", self_paced: true, inner })
         }
     }
@@ -66,7 +69,8 @@ pub fn start(gpu: &Gpu, fps: u32, on_frame: impl Fn(Frame) + Send + Sync + 'stat
 impl Drop for Capture {
     fn drop(&mut self) {
         match &mut self.inner {
-            Inner::Wgc { session, pool, token } => {
+            Inner::Wgc { session, pool, token, item, closed_token } => {
+                let _ = item.RemoveClosed(*closed_token);
                 let _ = pool.RemoveFrameArrived(*token);
                 let _ = session.Close();
                 let _ = pool.Close();
@@ -96,7 +100,7 @@ impl Agile {
     }
 }
 
-fn start_wgc(gpu: &Gpu, fps: u32, on_frame: OnFrame) -> Result<(Inner, bool)> {
+fn start_wgc(gpu: &Gpu, fps: u32, on_frame: OnFrame, fatal: OnFatal) -> Result<(Inner, bool)> {
     let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
     let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(gpu.monitor)? };
     let dxgi: IDXGIDevice = gpu.device.cast()?;
@@ -139,13 +143,19 @@ fn start_wgc(gpu: &Gpu, fps: u32, on_frame: OnFrame) -> Result<(Inner, bool)> {
         Ok(())
     });
     let token = pool.FrameArrived(&handler)?;
+    // The monitor was disconnected (or the item otherwise died): capture is over for good.
+    let closed_token = item.Closed(&TypedEventHandler::new(move |_, _| {
+        fatal("captured monitor went away".into());
+        Ok(())
+    }))?;
     if let Err(e) = session.StartCapture() {
+        let _ = item.RemoveClosed(closed_token);
         let _ = pool.RemoveFrameArrived(token);
         let _ = session.Close();
         let _ = pool.Close();
         return Err(e);
     }
-    Ok((Inner::Wgc { session, pool, token }, paced))
+    Ok((Inner::Wgc { session, pool, token, item, closed_token }, paced))
 }
 
 // ---- DXGI Desktop Duplication ------------------------------------------------------
@@ -171,7 +181,7 @@ fn duplicate(ctx: &DxgiCtx) -> Result<IDXGIOutputDuplication> {
     }
 }
 
-fn start_dxgi(gpu: &Gpu, fps: u32, on_frame: OnFrame) -> Result<Inner> {
+fn start_dxgi(gpu: &Gpu, fps: u32, on_frame: OnFrame, fatal: OnFatal) -> Result<Inner> {
     let mut freq = 0i64;
     unsafe { QueryPerformanceFrequency(&mut freq)? };
     let ctx = DxgiCtx {
@@ -187,7 +197,7 @@ fn start_dxgi(gpu: &Gpu, fps: u32, on_frame: OnFrame) -> Result<Inner> {
     let first = SendDup(first);
     let thread = std::thread::Builder::new()
         .name("dxgi-capture".into())
-        .spawn(move || dxgi_loop(ctx, first, stop2, on_frame))
+        .spawn(move || dxgi_loop(ctx, first, stop2, on_frame, fatal))
         .map_err(|_| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))?;
     Ok(Inner::Dxgi { stop, thread: Some(thread) })
 }
@@ -195,7 +205,7 @@ fn start_dxgi(gpu: &Gpu, fps: u32, on_frame: OnFrame) -> Result<Inner> {
 struct SendDup(IDXGIOutputDuplication);
 unsafe impl Send for SendDup {}
 
-fn dxgi_loop(ctx: DxgiCtx, first: SendDup, stop: Arc<AtomicBool>, on_frame: OnFrame) {
+fn dxgi_loop(ctx: DxgiCtx, first: SendDup, stop: Arc<AtomicBool>, on_frame: OnFrame, fatal: OnFatal) {
     let mut dup = Some(first.0);
     let mut backoff = Duration::ZERO;
     let (mut acquired, mut pointer_only, mut timeouts, mut lost) = (0u64, 0u64, 0u64, 0u64);
@@ -205,11 +215,26 @@ fn dxgi_loop(ctx: DxgiCtx, first: SendDup, stop: Arc<AtomicBool>, on_frame: OnFr
         let Some(d) = dup.as_ref() else {
             // Lost (mode change, fullscreen/flip transition, secure desktop, UAC). Usually
             // re-duplicating works immediately; back off only while it keeps failing.
+            // A removed GPU device can never duplicate again: hand over to the owner.
+            if let Err(r) = unsafe { ctx.device.GetDeviceRemovedReason() } {
+                fatal(format!("GPU device lost ({r})"));
+                break;
+            }
             if !backoff.is_zero() {
                 std::thread::sleep(backoff);
             }
             match duplicate(&ctx) {
                 Ok(d) => {
+                    // A mode change: the converter and encoder are sized for the old mode,
+                    // so hand over for a full rebuild instead of failing frame after frame.
+                    let mode = unsafe { d.GetDesc() }.ModeDesc;
+                    if (mode.Width, mode.Height) != ctx.size {
+                        fatal(format!(
+                            "display resolution changed ({}x{} -> {}x{})",
+                            ctx.size.0, ctx.size.1, mode.Width, mode.Height
+                        ));
+                        break;
+                    }
                     let gap = lost_at.elapsed().as_millis();
                     if gap > 100 {
                         log!("capture: desktop duplication restored after {gap} ms");
@@ -217,7 +242,9 @@ fn dxgi_loop(ctx: DxgiCtx, first: SendDup, stop: Arc<AtomicBool>, on_frame: OnFr
                     dup = Some(d);
                     backoff = Duration::ZERO;
                 }
-                Err(_) => backoff = (backoff * 2).clamp(Duration::from_millis(50), Duration::from_secs(10)),
+                // Capped at 1 s so capture resumes within a second of a UAC prompt or
+                // the lock screen closing.
+                Err(_) => backoff = (backoff * 2).clamp(Duration::from_millis(50), Duration::from_secs(1)),
             }
             continue;
         };
@@ -254,7 +281,9 @@ fn dxgi_loop(ctx: DxgiCtx, first: SendDup, stop: Arc<AtomicBool>, on_frame: OnFr
             }
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => timeouts += 1,
             Err(e) => {
-                if e.code() != DXGI_ERROR_ACCESS_LOST {
+                // ACCESS_LOST and INVALID_CALL are the normal ways a mode switch, fullscreen
+                // transition or secure desktop shows up; anything else is worth a log line.
+                if e.code() != DXGI_ERROR_ACCESS_LOST && e.code() != DXGI_ERROR_INVALID_CALL {
                     log!("capture: AcquireNextFrame: {e}");
                 }
                 lost += 1;

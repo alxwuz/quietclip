@@ -89,10 +89,15 @@ fn capture_loop(src: Source, ring: Arc<Mutex<PacketRing>>, stop: Arc<AtomicBool>
     }
     let mut last_err = String::new();
     // Re-open the default device whenever the stream breaks (unplugged, device switched
-    // off, exclusive-mode app); retry quietly every 2 s.
+    // off, exclusive-mode app; retry quietly every 2 s) or the default device changes
+    // (reopen at once).
     while !stop.load(Ordering::Relaxed) {
         match run_stream(src, &ring, &stop) {
-            Ok(()) => break,
+            Ok(End::Stopped) => break,
+            Ok(End::DefaultChanged) => {
+                log!("audio: default {} device changed, switching", src.name());
+                last_err.clear();
+            }
             Err(e) => {
                 if e != last_err {
                     log!("audio: {} unavailable: {e}", src.name());
@@ -109,13 +114,35 @@ fn capture_loop(src: Source, ring: Arc<Mutex<PacketRing>>, stop: Arc<AtomicBool>
     }
 }
 
-fn run_stream(src: Source, ring: &Mutex<PacketRing>, stop: &AtomicBool) -> Result<(), String> {
+enum End {
+    Stopped,
+    DefaultChanged,
+}
+
+/// How often to check whether the user switched the default device.
+const DEFAULT_CHECK: Duration = Duration::from_secs(2);
+
+fn device_id(device: &windows::Win32::Media::Audio::IMMDevice) -> String {
+    unsafe {
+        device
+            .GetId()
+            .map(|p| {
+                let s = p.to_string().unwrap_or_default();
+                windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+                s
+            })
+            .unwrap_or_default()
+    }
+}
+
+fn run_stream(src: Source, ring: &Mutex<PacketRing>, stop: &AtomicBool) -> Result<End, String> {
     unsafe {
         let e = |what: &'static str| move |err: windows::core::Error| format!("{what}: {err}");
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(e("device enumerator"))?;
         let flow = if src == Source::System { eRender } else { eCapture };
         let device = enumerator.GetDefaultAudioEndpoint(flow, eConsole).map_err(e("no default device"))?;
+        let id = device_id(&device);
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None).map_err(e("activate"))?;
         let ch = src.channels();
         // Ask WASAPI to convert to our format (48 kHz s16) so we never resample ourselves.
@@ -142,7 +169,16 @@ fn run_stream(src: Source, ring: &Mutex<PacketRing>, stop: &AtomicBool) -> Resul
             client.Start().map_err(e("start"))?;
             log!("audio: capturing {} (48 kHz, {ch} ch)", src.name());
             let block = ch as usize * 2;
+            let mut last_check = std::time::Instant::now();
             while !stop.load(Ordering::Relaxed) {
+                if last_check.elapsed() >= DEFAULT_CHECK {
+                    last_check = std::time::Instant::now();
+                    let now_default = enumerator.GetDefaultAudioEndpoint(flow, eConsole).map(|d| device_id(&d));
+                    if now_default.is_ok_and(|d| d != id) {
+                        let _ = client.Stop();
+                        return Ok(End::DefaultChanged);
+                    }
+                }
                 if WaitForSingleObject(event, 250) != WAIT_OBJECT_0 {
                     continue;
                 }
@@ -164,7 +200,7 @@ fn run_stream(src: Source, ring: &Mutex<PacketRing>, stop: &AtomicBool) -> Resul
                 }
             }
             let _ = client.Stop();
-            Ok(())
+            Ok(End::Stopped)
         })();
         let _ = CloseHandle(event);
         result

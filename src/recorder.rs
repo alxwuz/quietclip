@@ -43,6 +43,9 @@ pub struct Recorder {
     saving: Arc<AtomicBool>,
     size: (u32, u32),
     pub method: &'static str,
+    /// Captured monitor size and HDR state of the running pipeline.
+    pub src_size: (u32, u32),
+    pub hdr: bool,
 }
 
 fn video_ring(cfg: &Config) -> VideoRing {
@@ -74,6 +77,8 @@ impl Recorder {
             saving: Arc::new(AtomicBool::new(false)),
             size: (0, 0),
             method: "",
+            src_size: (0, 0),
+            hdr: false,
         }
     }
 
@@ -81,7 +86,7 @@ impl Recorder {
         self.pipeline.is_some()
     }
 
-    pub fn start(&mut self, cfg: &Config) -> Result<(), String> {
+    pub fn start(&mut self, cfg: &Config, fatal: pipeline::OnFatal) -> Result<(), String> {
         if self.pipeline.is_some() {
             return Ok(());
         }
@@ -91,8 +96,18 @@ impl Recorder {
                 r.push(data, pts, key);
             }
         });
-        let p = pipeline::start(cfg, sink, false)?;
+        let p = pipeline::start(cfg, sink, false, fatal)?;
+        // Resolution changed since the last run (display change, other monitor): old GOPs
+        // have different parameter sets, so a clip must not span them.
+        if self.size != (0, 0) && self.size != p.out_size {
+            log!("output size {:?} -> {:?}: clearing the video buffer", self.size, p.out_size);
+            if let Ok(mut r) = self.video.lock() {
+                r.clear();
+            }
+        }
         self.size = p.out_size;
+        self.src_size = p.src_size;
+        self.hdr = p.hdr;
         self.method = p.capture_method;
         self.pipeline = Some(p);
         // Audio failures never block video: each capture thread retries on its own.

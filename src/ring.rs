@@ -59,6 +59,11 @@ impl VideoRing {
         self.entries.len()
     }
 
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.write = 0;
+    }
+
     fn overlaps(e: &Entry, start: usize, len: usize) -> bool {
         e.offset < start + len && start < e.offset + e.len
     }

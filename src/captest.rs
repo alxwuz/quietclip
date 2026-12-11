@@ -81,7 +81,8 @@ fn run_inner(secs: u64, out: &PathBuf, synthetic: bool) -> Result<String, String
         g.1 = pts;
     });
 
-    let pipe = pipeline::start(&cfg, sink, synthetic)?;
+    let fatal: pipeline::OnFatal = Arc::new(|r: String| log!("capture-test: pipeline reported fatal: {r}"));
+    let pipe = pipeline::start(&cfg, sink, synthetic, fatal)?;
     // Skip startup cost (device/encoder creation) in the steady-state CPU number.
     std::thread::sleep(Duration::from_secs(1));
     let cpu0 = cpu_100ns();
