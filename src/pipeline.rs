@@ -28,6 +28,8 @@ pub struct Stats {
     pub errors: u64,
     pub submit_us_total: u64,
     pub submit_us_max: u64,
+    /// Keyframes re-encoded from the last frame because the screen was static.
+    pub keepalive: u64,
     /// Portion of submit_us_total spent issuing the video-processor blit.
     pub blt_us_total: u64,
 }
@@ -57,6 +59,11 @@ struct State {
     fatal_sent: bool,
     /// Test hook (`QC_TEST_FAIL_AFTER=<frames>`): report a fatal error after N frames.
     fail_after: Option<u64>,
+    /// GPU copy of the last converted frame, re-encoded as a keyframe when the screen has
+    /// been static for IDR_INTERVAL (capture delivers nothing then), so the buffer always
+    /// holds a recent keyframe and a static screen still saves a clip.
+    last_frame: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    last_frame_valid: bool,
     // Keep the device alive for as long as the converter/encoder use it.
     _gpu: Gpu,
 }
@@ -113,6 +120,8 @@ impl State {
             return;
         }
         self.stats.blt_us_total += t0.elapsed().as_micros() as u64;
+        unsafe { self._gpu.context.CopyResource(&self.last_frame, &enc.input_textures()[slot]) };
+        self.last_frame_valid = true;
         let force_idr = self.last_idr.is_none_or(|t| f.pts - t >= IDR_INTERVAL);
         match enc.submit(slot, f.pts, force_idr) {
             Ok(()) => {
@@ -129,10 +138,30 @@ impl State {
             Err(e) => self.on_error("encode", &e),
         }
     }
+
+    /// Called every ~500 ms. Re-encodes the last frame as a keyframe if nothing was
+    /// submitted for IDR_INTERVAL. A plain GPU copy plus one encode: no capture or convert.
+    fn keepalive(&mut self, now: i64) {
+        if self.fatal_sent || !self.last_frame_valid || now - self.last_pts < IDR_INTERVAL {
+            return;
+        }
+        let Some(enc) = self.enc.as_mut() else { return };
+        let Some(slot) = enc.acquire() else { return };
+        unsafe { self._gpu.context.CopyResource(&enc.input_textures()[slot], &self.last_frame) };
+        match enc.submit(slot, now, true) {
+            Ok(()) => {
+                self.last_pts = now;
+                self.last_idr = Some(now);
+                self.stats.keepalive += 1;
+            }
+            Err(e) => self.on_error("keepalive encode", &e),
+        }
+    }
 }
 
 pub struct Pipeline {
     capture: Option<Capture>,
+    keepalive: Option<(Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>)>,
     state: Arc<Mutex<State>>,
     pub src_size: (u32, u32),
     pub out_size: (u32, u32),
@@ -160,6 +189,7 @@ pub fn start(cfg: &Config, sink: Sink, synthetic: bool, fatal: OnFatal) -> Resul
     let adapter = gpu.adapter_name.clone();
     let encoder = enc.name();
     let hdr = gpu.hdr;
+    let last_frame = gpu::create_nv12_textures(&gpu.device, out, 1).map_err(|e| format!("NV12 texture: {e}"))?.remove(0);
 
     let state = Arc::new(Mutex::new(State {
         conv,
@@ -172,6 +202,8 @@ pub fn start(cfg: &Config, sink: Sink, synthetic: bool, fatal: OnFatal) -> Resul
         fatal: fatal.clone(),
         fatal_sent: false,
         fail_after: std::env::var("QC_TEST_FAIL_AFTER").ok().and_then(|v| v.parse().ok()),
+        last_frame,
+        last_frame_valid: false,
         _gpu: gpu,
     }));
     let st = state.clone();
@@ -197,7 +229,21 @@ pub fn start(cfg: &Config, sink: Sink, synthetic: bool, fatal: OnFatal) -> Resul
         "pipeline: {} {}x{} -> {}x{} @{}fps, {} -> {}{}",
         adapter, src.0, src.1, out.0, out.1, cfg.fps, capture_method, encoder, if hdr { " (HDR display)" } else { "" }
     );
-    Ok(Pipeline { capture: Some(capture), state, src_size: src, out_size: out, adapter, encoder, capture_method, hdr })
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (st2, stop2) = (state.clone(), stop.clone());
+    let ka = std::thread::Builder::new()
+        .name("keepalive".into())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                if let Ok(mut s) = st2.lock() {
+                    s.keepalive(crate::recorder::now_100ns());
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(Pipeline { keepalive: Some((stop, ka)), capture: Some(capture), state, src_size: src, out_size: out, adapter, encoder, capture_method, hdr })
 }
 
 impl Pipeline {
@@ -207,6 +253,10 @@ impl Pipeline {
 
     /// Stop capture, drain the encoder, and return final stats.
     pub fn stop(mut self) -> Stats {
+        if let Some((stop, t)) = self.keepalive.take() {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = t.join();
+        }
         self.capture.take(); // no more callbacks after this
         let enc = self.state.lock().ok().and_then(|mut s| s.enc.take());
         drop(enc); // drains in-flight frames through the sink

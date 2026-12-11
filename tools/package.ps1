@@ -33,5 +33,6 @@ $notes = @(
     ""
     "Free for noncommercial use (PolyForm Noncommercial 1.0.0); commercial use needs a license from the author."
 )
-$notes | Set-Content -Encoding utf8 (Join-Path $dist "NOTES.md")
+# UTF-8 without BOM (Windows PowerShell's -Encoding utf8 adds one, which GitHub shows as a stray char).
+[IO.File]::WriteAllLines((Join-Path $dist "NOTES.md"), [string[]]$notes, (New-Object Text.UTF8Encoding $false))
 Write-Host "dist\$name  $([math]::Round((Get-Item (Join-Path $dist $name)).Length / 1KB)) KB  sha256 $hash"

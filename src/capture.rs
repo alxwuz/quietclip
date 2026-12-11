@@ -161,6 +161,7 @@ fn start_wgc(gpu: &Gpu, fps: u32, on_frame: OnFrame, fatal: OnFatal) -> Result<(
 // ---- DXGI Desktop Duplication ------------------------------------------------------
 
 struct DxgiCtx {
+    monitor: windows::Win32::Graphics::Gdi::HMONITOR,
     device: ID3D11Device,
     output: IDXGIOutput,
     size: (u32, u32),
@@ -190,6 +191,7 @@ fn start_dxgi(gpu: &Gpu, fps: u32, on_frame: OnFrame, fatal: OnFatal) -> Result<
         size: gpu.monitor_size,
         interval: Duration::from_nanos(1_000_000_000 / fps.max(1) as u64),
         qpc_freq: freq,
+        monitor: gpu.monitor,
     };
     let first = duplicate(&ctx)?; // fail fast if neither backend works
     let stop = Arc::new(AtomicBool::new(false));
@@ -209,6 +211,9 @@ fn dxgi_loop(ctx: DxgiCtx, first: SendDup, stop: Arc<AtomicBool>, on_frame: OnFr
     let mut dup = Some(first.0);
     let mut backoff = Duration::ZERO;
     let (mut acquired, mut pointer_only, mut timeouts, mut lost) = (0u64, 0u64, 0u64, 0u64);
+    // On some systems duplication delivers nothing until the screen changes, so a screen
+    // that is static from the start would leave the buffer empty. Seed it once via GDI.
+    let mut seeded = false;
     let mut lost_at = Instant::now();
     let mut next_due = Instant::now();
     while !stop.load(Ordering::Relaxed) {
@@ -279,7 +284,19 @@ fn dxgi_loop(ctx: DxgiCtx, first: SendDup, stop: Arc<AtomicBool>, on_frame: OnFr
                     std::thread::sleep(rest);
                 }
             }
-            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => timeouts += 1,
+            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                timeouts += 1;
+                if !seeded && acquired == 0 {
+                    seeded = true;
+                    match gdi_snapshot(&ctx) {
+                        Ok(tex) => {
+                            on_frame(Frame { texture: &tex, pts: now_qpc_100ns(ctx.qpc_freq), content: ctx.size });
+                            log!("capture: static screen at start, seeded with a GDI snapshot");
+                        }
+                        Err(e) => log!("capture: GDI snapshot failed: {e}"),
+                    }
+                }
+            }
             Err(e) => {
                 // ACCESS_LOST and INVALID_CALL are the normal ways a mode switch, fullscreen
                 // transition or secure desktop shows up; anything else is worth a log line.
@@ -369,4 +386,73 @@ pub fn start_synthetic(gpu: &Gpu, fps: u32, on_frame: impl Fn(Frame) + Send + Sy
         }
     });
     Ok(Capture { method: "synthetic test pattern", self_paced: true, inner: Inner::Dxgi { stop, thread: Some(thread) } })
+}
+
+fn now_qpc_100ns(freq: i64) -> i64 {
+    let mut q = 0i64;
+    unsafe {
+        let _ = windows::Win32::System::Performance::QueryPerformanceCounter(&mut q);
+    }
+    (q as i128 * 10_000_000 / freq.max(1) as i128) as i64
+}
+
+/// One CPU screenshot of the captured monitor, uploaded as a BGRA texture. Used once, when
+/// duplication has delivered nothing (static screen) so the buffer isn't empty.
+fn gdi_snapshot(ctx: &DxgiCtx) -> Result<ID3D11Texture2D> {
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use windows::Win32::Graphics::Gdi::*;
+    let (w, h) = ctx.size;
+    unsafe {
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(ctx.monitor, &mut mi).as_bool() {
+            return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));
+        }
+        let screen = GetDC(None);
+        let mem = CreateCompatibleDC(Some(screen));
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32), // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let result = (|| {
+            let dib = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            let old = SelectObject(mem, dib.into());
+            let blt = BitBlt(mem, 0, 0, w as i32, h as i32, Some(screen), mi.rcMonitor.left, mi.rcMonitor.top, SRCCOPY);
+            SelectObject(mem, old);
+            let tex = blt.and_then(|_| {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: w,
+                    Height: h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let init = D3D11_SUBRESOURCE_DATA { pSysMem: bits, SysMemPitch: w * 4, SysMemSlicePitch: 0 };
+                let mut t = None;
+                ctx.device.CreateTexture2D(&desc, Some(&init), Some(&mut t))?;
+                Ok(t.unwrap())
+            });
+            let _ = DeleteObject(dib.into());
+            tex
+        })();
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+        result
+    }
 }
