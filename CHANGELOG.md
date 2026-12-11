@@ -25,10 +25,11 @@ First public release.
 - CPU while recording: ~1.1–1.5% of one core; 0 while paused.
 - Saving a 60 s clip with three audio tracks: 834 ms.
 - A/V sync: mean offset 0.7 ms over 25 flash/beep pairs, no drift.
-- Benchmark gate (`bench\bench.ps1`, deterministic GPU load at ~166 fps, 10 runs on / 10 off):
-  **PASS** on the release binary. Average FPS −0.06% (95% CI −0.37…+0.24%), 1% lows −0.42%
-  (95% CI −3.3…+2.5%, a noisier run). The previous gate run, on the build just before the
-  static-screen fix: −0.06% / −0.07%. Neither difference is statistically significant.
+- Benchmark gate (`bench\bench.ps1`): **result withdrawn, re-measurement pending.** The gate
+  runs published with this release were invalid: the display was asleep during them, so desktop
+  duplication delivered no frames and QuietClip captured nothing in the "on" runs. The script now
+  refuses to count an "on" run unless QuietClip actually captured frames. The earlier
+  measurements above (CPU, save time, A/V sync) were taken with capture working.
 
 ### Known limits
 - NVIDIA GPUs only (NVENC); AMD/Intel encoders are planned.

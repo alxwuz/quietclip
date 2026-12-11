@@ -98,7 +98,18 @@ for ($i = 1; $i -le $Runs; $i++) {
         $r = Invoke-Load $mode $i
         Write-Host ("  {0,-3} run {1,2}: {2,8:N1} fps  1% low {3,8:N1}" -f $mode, $i, $r.fps, $r.p1low)
         $rows += $r
-        if ($mode -eq "on") { Stop-QuietClip }
+        if ($mode -eq "on") {
+            Stop-QuietClip
+            # Guard: an "on" run only counts if QuietClip really captured. With the display off
+            # or asleep, desktop duplication delivers nothing and QuietClip idles, which would
+            # make the gate pass without measuring anything (happened on 2026-12-11).
+            $last = Get-Content (Join-Path $env:LOCALAPPDATA "QuietClip\quietclip.log") -Tail 30 |
+                Select-String "Stats \{ delivered: (\d+)" | Select-Object -Last 1
+            $delivered = if ($last) { [int]$last.Matches[0].Groups[1].Value } else { 0 }
+            if ($delivered -lt [int]($Seconds * 10)) {
+                throw "on-run $i: QuietClip captured only $delivered frames (display off or asleep?). Aborting: the result would not measure capture."
+            }
+        }
     }
 }
 $rows | Export-Csv -NoTypeInformation (Join-Path $Out "runs.csv")
