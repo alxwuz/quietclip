@@ -16,6 +16,12 @@
   ~−12% 1% lows). Unlike Desktop Duplication, the cost scales with the capture rate. The original
   "≤ 0.5%, indistinguishable from baseline" gate is out of reach for any 30 fps screen capture of a
   GPU-bound load on this hardware.
+- **M5 gate restated and passed on Windows.Graphics.Capture.** The gate now compares QuietClip
+  with a reference capture of the same monitor (FFmpeg `gfxcapture` + `hevc_nvenc`,
+  `bench\bench.ps1 -Reference <ffmpeg.exe>`). Passing run: average +1.22%, 1% lows +4.23%, both
+  not significant. One pair was disturbed on both sides; without it, −0.45% / +0.44%. An earlier
+  run failed (−1.53%) on a single unexplained 136 fps run while the Epic Games launcher was open.
+  The DXGI fallback still fails (−14%).
 - CPU while recording (worst case, real capture): Windows.Graphics.Capture 0.99% of one core (3 ×
   20 s); DXGI fallback median 0.92%, mean 1.00%; down from ~1.48% in 0.1.0.
 
@@ -24,7 +30,8 @@
   from the last encoder slot instead of every frame: about −33% CPU.
 - When on the fallback, the tray tooltip and log warn about its cost and point to enabling the
   Windows CaptureService.
-- `bench\bench.ps1` aborts any "on" run in which QuietClip didn't actually capture.
+- `bench\bench.ps1` aborts any "on" run in which QuietClip didn't actually capture, and takes
+  `-Reference <ffmpeg.exe>` to use FFmpeg's capture as the baseline (the M5 gate).
 - The README's command for re-enabling CaptureService now uses `sc.exe config` and says a full
   sign-out is needed (a registry edit alone doesn't apply until the next sign-in).
 

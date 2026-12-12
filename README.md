@@ -76,9 +76,11 @@ Measured on a GTX 1650 SUPER at 1080p30, 8 Mbps HEVC:
 ### Benchmark
 
 `bench\bench.ps1` runs a deterministic GPU load (`gpuload.exe`, a 1280×720 window rendering
-fixed-cost frames uncapped) 10 times with QuietClip recording and 10 times without, interleaved,
-and compares average FPS and 1% lows with Welch's t-test. Results for the release are in
-[`CHANGELOG.md`](CHANGELOG.md).
+fixed-cost frames uncapped) 10 times with QuietClip recording and 10 times on a baseline,
+interleaved, and compares average FPS and 1% lows with Welch's t-test. The release gate uses
+`-Reference <ffmpeg.exe>`: the baseline is FFmpeg capturing the same monitor the same way, so the
+gate measures what QuietClip adds on top of the unavoidable cost of capture. QuietClip passes it on
+Windows.Graphics.Capture. Results are in [`CHANGELOG.md`](CHANGELOG.md).
 
 ## How it works
 

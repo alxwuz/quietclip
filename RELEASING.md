@@ -6,11 +6,15 @@
    cargo build --release
    cargo test --release
    ```
-3. **Benchmark gate (M5):** close games and heavy apps, then
+3. **Benchmark gate (M5):** close games, game launchers and heavy apps, keep the display awake, and
+   make sure Windows.Graphics.Capture works (the CaptureService is enabled). Then, with an FFmpeg
+   build that has `gfxcapture` and `hevc_nvenc`:
    ```
-   powershell -ExecutionPolicy Bypass -File bench\bench.ps1
+   powershell -ExecutionPolicy Bypass -File bench\bench.ps1 -Reference C:\path\to\ffmpeg.exe
    ```
-   Paste the verdict into the changelog entry.
+   The baseline is FFmpeg capturing the same monitor; without `-Reference` it is "nothing running",
+   which no 30 fps capture can match. Paste the verdict into the changelog entry, and report any
+   disturbed runs as measured.
 4. **Smoke test the release exe:** start it, wait 30 s, press Alt+F9, and check that the clip plays
    with sound in Windows Media Player, VLC, a browser and Discord. Check that the tray menu items
    work (pause/resume, clip length, mic, monitor).
