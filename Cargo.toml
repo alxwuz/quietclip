@@ -1,6 +1,6 @@
 [package]
 name = "quietclip"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Always-on, near-zero-overhead instant replay recorder for Windows (NVENC)"
 repository = "https://github.com/alxwuz/quietclip"

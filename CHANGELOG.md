@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 — 2026-12-12
 
 ### Measured (replaces the withdrawn 0.1.0 benchmark claim)
 - **Benchmark gate with real capture: FAIL on the DXGI Desktop Duplication fallback.** GPU-bound
