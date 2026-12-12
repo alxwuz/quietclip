@@ -7,9 +7,17 @@
   load 162.9 → 140.3 fps (−13.9%, 95% CI −15.9…−11.9%), 1% lows −11.7%. The diagnosis shows the
   cost is Desktop Duplication itself: FFmpeg's `ddagrab` costs the same −15%, even when grabbing
   at 1 fps, while QuietClip's own convert + encode pipeline (synthetic source) costs ~1%.
-  Windows.Graphics.Capture, the primary path, is not measured yet.
-- CPU while recording (worst case, real capture): median 0.92%, mean 1.00% of one core, down from
-  ~1.48% in 0.1.0.
+- **Benchmark gate on Windows.Graphics.Capture (the normal path): FAIL, but at the capture floor.**
+  Average FPS 163.5 → 153.2 (−6.3%; the median run −3.9%: one "on" run dipped to 115 fps), 1% lows
+  150.4 → 131.2 (−12.7%). A side-by-side check (2 rounds, 12 s each): nothing 164.1 fps (1% low
+  152.6), QuietClip 158.2 (134.9), FFmpeg `gfxcapture` (WGC) + NVENC at 30 fps 158.1 (132.5), the
+  same at 1 fps 163.5 (140.3), and QuietClip's convert + encode alone (synthetic source) 162.1 (139.2).
+  QuietClip costs exactly what any 30 fps WGC capture with NVENC costs on this GPU (~−3.6% average,
+  ~−12% 1% lows). Unlike Desktop Duplication, the cost scales with the capture rate. The original
+  "≤ 0.5%, indistinguishable from baseline" gate is out of reach for any 30 fps screen capture of a
+  GPU-bound load on this hardware.
+- CPU while recording (worst case, real capture): Windows.Graphics.Capture 0.99% of one core (3 ×
+  20 s); DXGI fallback median 0.92%, mean 1.00%; down from ~1.48% in 0.1.0.
 
 ### Changed
 - NVENC output is harvested on the capture thread (no output thread), and the keepalive copies
@@ -17,6 +25,8 @@
 - When on the fallback, the tray tooltip and log warn about its cost and point to enabling the
   Windows CaptureService.
 - `bench\bench.ps1` aborts any "on" run in which QuietClip didn't actually capture.
+- The README's command for re-enabling CaptureService now uses `sc.exe config` and says a full
+  sign-out is needed (a registry edit alone doesn't apply until the next sign-in).
 
 ## 0.1.0 — 2026-12-11
 

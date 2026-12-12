@@ -66,8 +66,9 @@ Measured on a GTX 1650 SUPER at 1080p30, 8 Mbps HEVC:
 
 | | |
 |---|---|
-| Game impact | **With the DXGI fallback: about −14% FPS in GPU-bound games** (163 → 140 fps in the benchmark). This is the cost of Windows Desktop Duplication itself: FFmpeg's grabber costs the same, even at 1 fps. QuietClip's own convert + encode costs ~1%. The primary Windows.Graphics.Capture path is not measured yet. |
-| CPU while recording | ~1.1–1.5% of one core (worst case: full-screen animation) |
+| Game impact (Windows.Graphics.Capture, the normal path) | **About −4% average FPS and −12% 1% lows in a GPU-bound game** (164 → 158 fps in the benchmark). FFmpeg's own Windows.Graphics.Capture grabber with NVENC costs exactly the same (158 fps), so this is what capturing the screen 30 times a second costs on this GPU, not overhead QuietClip adds. |
+| Game impact (DXGI fallback) | **About −14% FPS** (163 → 140 fps). This is the cost of Windows Desktop Duplication itself: FFmpeg's grabber costs the same, even at 1 fps. |
+| CPU while recording | ~1% of one core on either capture path (worst case: full-screen 60 fps animation) |
 | Idle CPU (tray only, paused) | 0 |
 | Memory | ~200 MB private: an 80 MB video ring + 18 MB audio rings for 60 s, and ~100 MB used by the NVIDIA driver and encoder session |
 | Saving a 60 s clip (3 audio tracks) | < 1 s |
@@ -99,9 +100,12 @@ screen and UAC prompts, and audio device switches. The full design is in [`SPEC.
 
 - **If Windows.Graphics.Capture is unavailable, the fallback costs about 14% FPS in GPU-heavy games.**
   Debloated Windows images often disable the `CaptureService` it needs; the tray tooltip tells you
-  when QuietClip is on the fallback. To re-enable the service (admin PowerShell, then sign out and
-  back in):
-  `Set-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Services\CaptureService -Name Start -Value 3`
+  when QuietClip is on the fallback. To re-enable the service, run this in an admin PowerShell, then
+  sign out and back in (locking the screen is not enough):
+  `sc.exe config CaptureService start= demand`
+  Editing the service's `Start` value in the registry is not enough on its own: Windows only reads
+  it at boot or sign-in, and the per-user copy of the service made at your current sign-in stays
+  disabled until then.
 - SDR only: with Windows HDR on, colors may look washed out (the tray tooltip says so).
 - Old games using true exclusive fullscreen can bypass the desktop compositor and capture black.
 - DRM-protected video (some players and browsers) captures as black.
