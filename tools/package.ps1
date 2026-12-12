@@ -18,7 +18,7 @@ $hash = (Get-FileHash (Join-Path $dist $name) -Algorithm SHA256).Hash.ToLower()
 "$hash  $name" | Set-Content -Encoding ascii (Join-Path $dist "SHA256SUMS.txt")
 
 # Release notes = this version's CHANGELOG section + install notes.
-$log = Get-Content (Join-Path $root "CHANGELOG.md")
+$log = Get-Content -Encoding UTF8 (Join-Path $root "CHANGELOG.md")
 $start = ($log | Select-String "^## $([regex]::Escape($version))").LineNumber
 if (-not $start) { throw "no CHANGELOG entry for $version" }
 $end = ($log | Select-Object -Skip $start | Select-String "^## ").LineNumber | Select-Object -First 1
